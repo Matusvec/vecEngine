@@ -85,17 +85,22 @@ public:
 
 	// Bank-angle protection, fly-by-wire style (the arcade BLACKBOX capped bank at 60 deg). It shapes the roll key
 	// BEFORE the actuator, so cmd -> meas keeps the exact lag telemetry assumes and telemetry shows the limited
-	// command. From bankLimitDeg - bankFadeDeg up, the bank-increasing part of the key fades out against the bank
-	// predicted bankLeadSec ahead; past the limit a restoring command (bankRestoreGain per degree over) rolls back.
-	// A command toward wings-level is never reduced. Off on the ground and below the fade zone; 0 disables.
+	// command. From bankLimitDeg - bankFadeDeg up, the bank-increasing part of the key fades out against the
+	// Euler roll predicted bankLeadSec ahead; past the limit a restoring command (bankRestoreGain per degree over)
+	// rolls back. A command toward wings-level is never reduced. Off on the ground, below the fade zone, while
+	// inverted (|roll| >= 90: past vertical in a loop the Euler roll reads ~180) and beyond bankPitchGateDeg of
+	// pitch, so loops, half-rolls and vertical manoeuvres are the pilot's own. bankLimitDeg = 0 disables it.
+	// (Not wing tilt asin(-right.y): in a steep nose-down spiral the tilt stays under 45 deg at any roll, so a held
+	// key rolls the aircraft over.)
 	float bankLimitDeg = 60.0f;
 	float bankFadeDeg = 15.0f;
 	float bankLeadSec = 0.3f;      // tuned: <= 0.4 deg overshoot at tau 0.05, one damped overshoot at tau 0.6
 	float bankRestoreGain = 0.1f;
+	float bankPitchGateDeg = 75.0f;  // off beyond this |pitch|: near vertical the bank angle means nothing
 	float rollCommand = 0.0f;  // shaped roll command actually sent to the aileron actuator, -1..1
 
 	// On the ground below this throttle the wheel brakes come on by themselves, so idle stops the aircraft.
-	// SPACE's 0.05 idle creep sits exactly at the threshold and still rolls.
+	// BLACKBOX's SPACE creep (throttle 0.10) is above it and rolls.
 	float autoBrakeThrottle = 0.05f;
 
 private:

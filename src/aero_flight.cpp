@@ -97,7 +97,8 @@ float AeroFlight::eulerRollRateDeg() const {
 
 float AeroFlight::protectBank(float pilotRoll, bool ground) const {
 	const float bank = std::fabs(roll);
-	if (ground || bankLimitDeg <= 0.0f || bank < bankLimitDeg - bankFadeDeg) return pilotRoll;
+	if (ground || bankLimitDeg <= 0.0f || bank < bankLimitDeg - bankFadeDeg || bank >= 90.0f
+	    || std::fabs(pitch) >= bankPitchGateDeg) return pilotRoll;
 	const float side = roll >= 0.0f ? 1.0f : -1.0f;  // a command times side > 0 increases |bank|
 	const float predicted = bank + side * eulerRollRateDeg() * bankLeadSec;
 	float outward = pilotRoll * side;

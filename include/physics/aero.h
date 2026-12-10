@@ -30,9 +30,9 @@ namespace aero {
 glm::quat orientationFromEuler(float yawDeg, float pitchDeg, float rollDeg);
 glm::vec3 eulerFromOrientation(const glm::quat& q, float previousYawDeg = 0.0f);
 
-// Lift/drag coefficient curves of one surface: linear lift up to +-alphaStallDeg, then a smooth
-// (C1) blend over a few degrees into flat-plate behaviour (Cl = sin 2a, Cd = cd0 + 1.9 sin^2 a),
-// which covers the full +-180 deg range. alpha in radians, the surface's local angle of attack
+// Lift/drag coefficient curves of one surface: linear lift up to +-alphaStallDeg, then a continuous
+// (C0) blend over a few degrees into flat-plate behaviour (Cl = sin 2a, Cd = cd0 + 1.9 sin^2 a),
+// which covers the full +-180 deg range. Cl peaks at the stall, with a corner there. alpha in radians, the surface's local angle of attack
 // (free-stream angle + incidence + control deflection).
 struct Airfoil {
 	float cl0 = 0.0f;             // Cl at alpha = 0

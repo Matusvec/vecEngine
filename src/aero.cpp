@@ -20,7 +20,7 @@ constexpr float SUBSTEP = 1.0f / 240.0f;
 constexpr float MAX_DT = 0.25f;
 constexpr float STALL_BLEND_DEG = 6.0f;  // linear lift blends into flat plate over this many degrees past stall
 constexpr float MIN_FLOW = 0.5f;         // m/s: slower than this a surface is in still air, alpha undefined, no force
-constexpr float FRICTION_SLIP = 0.2f;    // m/s: contact friction ramps to its full value over this much slip
+constexpr float FRICTION_SLIP = 0.2f;    // m/s: contact friction ramps to its full value over this much slip (or more under heavy load, see the gear loop)
 constexpr float HARD_TRAVEL = 0.25f;     // m: no contact point may sink further than this below the surface
 constexpr float CG_FLOOR = 0.45f;        // m: fuselage half-height; the CG never goes nearer the surface
 
@@ -145,6 +145,8 @@ ForceReport evaluate(const AircraftDef& def, const BodyState& s, const Controls&
 	// Gear and skids: spring/damper normal force, rolling/brake friction along the wheel, side friction across.
 	glm::vec3 gear(0.0f);  // world
 	const glm::vec3 omegaWorld = R * s.angularVelocity;
+	const float invMass = 1.0f / std::max(def.mass, 1e-3f);
+	const glm::vec3 inertia = glm::max(def.inertia, glm::vec3(1e-3f));
 	for (const GearLeg& leg : def.gear) {
 		glm::vec3 rW = R * leg.position;
 		float depth = env.groundHeight - (s.position.y + rW.y);
@@ -161,10 +163,18 @@ ForceReport evaluate(const AircraftDef& def, const BodyState& s, const Controls&
 		heading = hLen > 1e-3f ? heading / hLen : AXIS_X;  // pointing straight up or down: any heading
 		glm::vec3 side = glm::cross(AXIS_Y, heading);
 
+		// Below the slip speed the friction ramp is a damper of mu N / slip. An explicit substep overshoots
+		// once mu N h / slip times the contact's effective inverse mass passes 1 (a hard touchdown puts
+		// ~60 kN on a main leg, and the slip then flips sign every substep), so a heavy load widens the
+		// ramp to keep that gain at 1/3. Ordinary loads keep FRICTION_SLIP.
+		auto friction = [&](const glm::vec3& dir, float mu) {
+			glm::vec3 arm = glm::cross(leg.position, Rt * dir);  // body: moment arm of a force along dir
+			float invMeff = invMass + glm::dot(arm, arm / inertia);
+			float slip = std::max(FRICTION_SLIP, 3.0f * SUBSTEP * mu * N * invMeff);
+			return -dir * (mu * N * saturate(glm::dot(vp, dir) / slip));
+		};
 		float muLong = leg.rollingFriction + leg.brakingFriction * c.brake;
-		glm::vec3 F = AXIS_Y * N
-		            - heading * (muLong * N * saturate(glm::dot(vp, heading) / FRICTION_SLIP))
-		            - side * (leg.lateralFriction * N * saturate(glm::dot(vp, side) / FRICTION_SLIP));
+		glm::vec3 F = AXIS_Y * N + friction(heading, muLong) + friction(side, leg.lateralFriction);
 		gear += F;
 		torque += glm::cross(leg.position, Rt * F);
 	}
@@ -244,8 +254,8 @@ glm::vec3 eulerFromOrientation(const glm::quat& q, float previousYawDeg) {
 	return {previousYawDeg, pitchDeg, glm::degrees(std::atan2(sinP * rx, rz))};
 }
 
-// Linear up to stall, then a C1 blend into a flat plate (Cl = sin 2a), so Cl peaks at alphaStallDeg
-// and falls after it. A surface with alphaStallDeg >= 180 never blends (drag-only bodies).
+// Linear up to stall, then a continuous (C0) blend into a flat plate (Cl = sin 2a): Cl peaks at
+// alphaStallDeg, with a corner there (the linear part is clamped), and falls after it. A surface with alphaStallDeg >= 180 never blends (drag-only bodies).
 float Airfoil::cl(float alphaRad) const {
 	float a = wrapPi(alphaRad);
 	float stall = glm::radians(alphaStallDeg);
@@ -425,7 +435,9 @@ AircraftDef AircraftDef::trainer() {
 	AircraftDef d;
 	d.name = "trainer";
 	d.mass = 2400.0f;
-	d.inertia = glm::vec3(4500.0f, 11000.0f, 5000.0f);  // roll, yaw, pitch
+	// roll, yaw, pitch. A flat airframe has I_yaw ~ I_roll + I_pitch, and no mass distribution can exceed it
+	// (each principal moment is at most the sum of the other two).
+	d.inertia = glm::vec3(4500.0f, 9400.0f, 5000.0f);
 	d.maxThrust = 11000.0f;
 	d.propZeroThrustSpeed = 260.0f;
 	d.maxSteerDeg = 30.0f;

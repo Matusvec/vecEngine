@@ -72,7 +72,7 @@ To win, fly through every ring (+200 each) and pop every balloon (+100 each). Yo
 | `SPACE`              | release the brakes and creep forward. Add throttle to take off. Refused while the tail is held. |
 | `W` / `S`, `1` – `9` | throttle                                                |
 | `↑` / `↓`            | pitch (yoke convention: `↓` = pull, nose up). Pull at about 40 m/s to rotate. |
-| `←` / `→`            | bank in the air, steer the nosewheel on the ground. Bank is protected at 60°: hold the key to stay there (`AeroFlight::bankLimitDeg = 0` frees it). |
+| `←` / `→`            | bank in the air, steer the nosewheel on the ground. Bank is protected at 60°: hold the key to stay there. It stands aside inverted or nose-steep, so loops work (`AeroFlight::bankLimitDeg = 0` frees it). |
 | `Q` / `E`            | rudder (nose left / right), also steers the nosewheel   |
 | `B`                  | wheel brakes. On the ground below 5% throttle they come on by themselves. |
 | Mouse                | orbit the camera around the aircraft                    |
@@ -119,12 +119,13 @@ docs/ENGINE_BACKLOG.md rendering backlog + rigid-body aerodynamics plan
 
 ## Tests
 
-`make test` builds `flight_tests`: 99 checks in about 4 s, with no window and no GL context. Each check prints the value it measured, and the binary exits with a nonzero status on any failure.
+`make test` builds `flight_tests`: 123 checks in about 4 s, with no window and no GL context. Each check prints the value it measured, and the binary exits with a nonzero status on any failure.
 
 - **Engine (29):** deterministic and varying terrain height, frustum culling, camera basis vectors, `holds.json` parsing, OBJ parsing, and the arcade ground model (takeoff under throttle, the wingtip clamp while banking low, stall at idle).
-- **Aero core (43):** ISA air density; airfoil curves (linear to the stall, peak, drop, Cd = cd0 + K·Cl²); tunnel lift scaling with ρ and V², static stability, max L/D; the trainer's targets (rests 1.2 m on its gear, 1 g stall, takeoff, max speed, roll rate, brake stop, trim holding altitude for 60 s, hands-off trim speed, spiral stability, at most 4.5 g at full elevator); idle glide ratio against the tunnel's L/D; robustness (same result at dt 1/20 and 0.25 s, a 20 m/s sink onto the gear, no NaN at zero airspeed).
+- **Aero core (49):** ISA air density; airfoil curves (linear to the stall, peak, drop, Cd = cd0 + K·Cl²); tunnel lift scaling with ρ and V², static stability, max L/D; the trainer's targets (rests 1.2 m on its gear, 1 g stall, takeoff, max speed, roll rate, brake stop, trim holding altitude for 60 s, hands-off trim speed, spiral stability, at most 4.5 g at full elevator); idle glide ratio against the tunnel's L/D; robustness (same result at dt 1/20 and 0.25 s, a 20 m/s sink onto the gear, no NaN at zero airspeed, no gear-friction chatter on 3-8 m/s touchdowns against a fine-step reference).
+- **Physics laws (13):** the model against textbook physics rather than tuning targets: free fall (exact velocity, first-order position convergence), lift does no work (drag- and thrust-free energy conserved), torque-free angular momentum and energy conserved, a realizable inertia tensor, level-turn rate g·tanφ/V and load factor 1/cosφ, Galilean invariance under wind, rotational and mirror symmetry, static gear equilibrium.
 - **AeroFlight (12):** Euler ↔ quaternion against the renderer's plane matrix, `forward()`, reset and freeze, throttle and aileron lag identical to the arcade controller, idle auto-brake.
-- **AeroFlight scenarios (15):** flown through `FlightInput` keys only by a scripted pilot: a full circuit (takeoff, 30° right turn holding altitude, idle approach, flare, touchdown with no bounce or skid strike, auto-brake stop), turn direction, and bank protection (holds 60° with a healthy or failing actuator, rolls out at full rate, switchable off).
+- **AeroFlight scenarios (20):** flown through `FlightInput` keys only by a scripted pilot: a full circuit (takeoff, 30° right turn holding altitude, idle approach, flare, touchdown with no bounce or skid strike, auto-brake stop), turn direction in the air and nosewheel steering on the ground, bank protection (holds 60° with a healthy or failing actuator, rolls out at full rate, switchable off), and a pull-only loop the protection stays out of.
 
 The aero targets come from the CONTRACT TARGETS block in `include/physics/aero.h`.
 
@@ -160,7 +161,7 @@ apps         blackbox (flies it), windtunnel (sweeps it)
 ```
 
 - **Aero core:** the aircraft is a rigid body (mass, inertia, CG) carrying a list of surfaces: wing panels, tailplane, fin and a fuselage drag body. Each substep every surface sees its local airflow `-(v + ω × r - wind)`, with the spanwise part removed, and gets lift and drag from its Cl/Cd(α) curve: linear up to the stall, then blending into a flat plate. The forces are applied at the surface's position, so the same numbers make the pitch, roll and yaw moments. Air density follows the ISA table, thrust fades with airspeed, and gear legs are spring-dampers with rolling, braking and side friction, plus skids at the wingtips, tail, nose, canopy and fin top and a hard floor, so nothing clips the ground. It integrates with semi-implicit Euler at 1/240 s or finer. With no GL, the tests and the wind tunnel link it alone.
-- **AeroFlight:** the adapter BLACKBOX talks to. It keeps the arcade controller's public surface (position, yaw/pitch/roll, throttle, the aileron actuator lag that telemetry depends on). Elevator and rudder are slewed so a key tap does not slam full deflection, and the brakes come on at idle on the ground. Bank-angle protection fades the roll key out from 45° and holds 60°, shaping the command before the actuator so telemetry still sees the exact lag.
+- **AeroFlight:** the adapter BLACKBOX talks to. It keeps the arcade controller's public surface (position, yaw/pitch/roll, throttle, the aileron actuator lag that telemetry depends on). Elevator and rudder are slewed so a key tap does not slam full deflection, and the brakes come on at idle on the ground. Bank-angle protection fades the roll key out from 45° and holds 60°, shaping the command before the actuator so telemetry still sees the exact lag. It stands aside when inverted or with the nose within 15° of vertical, so loops fly.
 - **Aircraft definition:** C++ for now (`aero::AircraftDef::trainer()`). A JSON definition shared by the sim and the tunnel is next.
 - The arcade `FlightController` still drives the `flight` game.
 

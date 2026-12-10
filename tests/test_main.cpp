@@ -812,6 +812,69 @@ void test_aero_robustness() {
 		           "(lowest CG %.2f m, final %.2f m)", rate, minCG, s.position.y - kSurface));
 	}
 
+	// Firm touchdowns don't make the gear friction chatter (review regression). Wings level at a 5 deg landing
+	// attitude, heading -90, 45 m/s with a 0.5 m/s sideways drift, sinking 3, 5 and 8 m/s, the lowest wheel 2 cm up.
+	// The drift is a 0.6 deg crab, the kind every real touchdown has. Without it a symmetric touchdown has no
+	// lateral slip for the friction to act on; only float noise would seed the instability, and the reference
+	// roll rate would be ~0. Calls of dt = 1/240 are one substep each. For 0.3 s after first main-wheel contact:
+	//   - lateral slip at each main wheel never flips sign on 3+ consecutive substeps. Only slips of 1 mm/s or more
+	//     count; float noise is ~1e-5 m/s;
+	//   - peak |roll rate| is within 25% of a reference run at dt = 1/2400 (one 1/2400 s substep per call).
+	{
+		struct Touchdown { bool contact = false; float peakRoll = 0.0f, maxSlip = 0.0f; int flipRun = 0; };
+		auto touchdown = [&](float sink, int callsPerSecond) {
+			const float yaw = glm::radians(-90.0f);
+			const glm::vec3 fwd{std::cos(yaw), 0.0f, std::sin(yaw)}, right{-std::sin(yaw), 0.0f, std::cos(yaw)};
+			aero::BodyState s;
+			s.orientation = aero::orientationFromEuler(-90.0f, 5.0f, 0.0f);
+			float lowest = kInf;
+			for (const aero::GearLeg& g : def.gear) trackMin(lowest, (s.orientation * g.position).y);
+			s.position = {0.0f, kSurface - lowest + 0.02f, 0.0f};
+			s.velocity = fwd * 45.0f + right * 0.5f + glm::vec3(0.0f, -sink, 0.0f);
+			const float dt = 1.0f / callsPerSecond;
+			Touchdown td;
+			float contactT = NAN;
+			std::vector<float> prevSlip(def.gear.size(), 0.0f);
+			std::vector<int> run(def.gear.size(), 0);
+			for (int i = 1; i <= callsPerSecond; ++i) {
+				aero::step(def, s, aero::Controls{}, groundAt(kSurface), dt);
+				const float t = i * dt;
+				const glm::vec3 omegaW = s.orientation * s.angularVelocity;
+				glm::vec3 heading = s.orientation * kNose;
+				heading.y = 0.0f;
+				heading = glm::normalize(heading);
+				const glm::vec3 side = glm::cross(kUp, heading);
+				for (size_t k = 0; k < def.gear.size(); ++k) {
+					const aero::GearLeg& g = def.gear[k];
+					if (g.steers || !(g.brakingFriction > 0.0f)) continue;  // main wheels only
+					const glm::vec3 rW = s.orientation * g.position;
+					if (kSurface - (s.position.y + rW.y) <= 0.0f) { prevSlip[k] = 0.0f; run[k] = 0; continue; }
+					if (std::isnan(contactT)) contactT = t;
+					const float slip = glm::dot(s.velocity + glm::cross(omegaW, rW), side);
+					if (t - contactT <= 0.3f) {
+						td.contact = true;
+						trackMax(td.maxSlip, std::fabs(slip));
+						const bool flip = std::fabs(slip) >= 1e-3f && std::fabs(prevSlip[k]) >= 1e-3f && slip * prevSlip[k] < 0.0f;
+						run[k] = flip ? run[k] + 1 : 0;
+						td.flipRun = std::max(td.flipRun, run[k]);
+					}
+					prevSlip[k] = slip;
+				}
+				if (!std::isnan(contactT) && t - contactT <= 0.3f) trackMax(td.peakRoll, std::fabs(s.angularVelocity.x));
+			}
+			return td;
+		};
+		for (float sink : {3.0f, 5.0f, 8.0f}) {
+			const Touchdown a = touchdown(sink, 240), ref = touchdown(sink, 2400);
+			check(a.contact && a.flipRun < 3,
+			      strf("%.0f m/s sink touchdown: main-wheel lateral slip never alternates sign on 3+ consecutive substeps "
+			           "(longest run %d, max slip %.3f m/s)", sink, a.flipRun, a.maxSlip));
+			check(a.contact && ref.contact && ref.peakRoll > 0.0f && std::fabs(a.peakRoll / ref.peakRoll - 1.0f) <= 0.25f,
+			      strf("%.0f m/s sink touchdown: peak roll rate within 25%% of a 1/2400 s reference (%.4f vs %.4f rad/s, x%.3f)",
+			           sink, a.peakRoll, ref.peakRoll, a.peakRoll / ref.peakRoll));
+		}
+	}
+
 	// Zero airspeed.
 	{
 		aero::BodyState still;
@@ -1293,6 +1356,66 @@ void test_aero_flight_scenarios() {
 		      strf("bank protection, tau 0.6: actuator lags the shaped command with the exp form (max error %.2e deg)", r.lagErr));
 	}
 	{
+		// Loop (review regression): trimmed at 115 m/s, 1500 m, heading -Z, throttle 9, only the pull key for 8 s.
+		// Bank protection must not act in a loop. As the nose passes vertical the Euler roll flips to 180, which is
+		// not a bank. While the nose is within 30 deg of vertical (pitch >= 60) |rollCommand| stays < 0.05, and the
+		// pull must take the nose past +80 deg for that to mean anything.
+		Camera cam({0.0f, 1500.0f, 0.0f}, {0.0f, 1.0f, 0.0f}, -90.0f, 0.0f);
+		AeroFlight f(cam, {0.0f, 1500.0f, 0.0f}, 30.0f);
+		const aero::Trim t = aero::trimLevel(f.aircraft, 115.0f, 1500.0f);
+		f.body = aero::trimmedState(f.aircraft, t, 115.0f, {0.0f, 1500.0f, 0.0f}, -90.0f);
+		f.throttle = t.throttle;
+		float maxPitch = -90.0f, nearVertical = 0.0f, anywhere = 0.0f, windowS = 0.0f;
+		for (int i = 1; i <= 8 * 60; ++i) {
+			FlightInput in;
+			in.pitchAxis = 1.0f;
+			if (i == 1) in.throttlePreset = 8;  // key 9
+			f.step(kDt, in);
+			trackMax(maxPitch, f.pitch);
+			trackMax(anywhere, std::fabs(f.rollCommand));
+			if (f.pitch >= 60.0f) {
+				trackMax(nearVertical, std::fabs(f.rollCommand));
+				windowS += kDt;
+			}
+		}
+		check(t.ok && maxPitch > 80.0f && windowS > 0.0f && nearVertical < 0.05f,
+		      strf("loop, pull only for 8 s: bank protection stays out while the nose passes vertical, |rollCommand| < 0.05 "
+		           "(max %.3f over %.1f s with pitch >= 60; max %.3f anywhere; peak pitch %.1f)",
+		           nearVertical, windowS, anywhere, maxPitch));
+	}
+	{
+		// Ground steering sense: rolling at about 10 m/s on BLACKBOX's ground, heading -Z, one key held for 2 s.
+		// RIGHT (rollAxis +1, which steers the nosewheel on the ground) and E (yawAxis +1) turn the nose right, so
+		// Euler yaw INCREASES, the same sense as the arcade model; LEFT and Q decrease it. The throttle holds speed
+		// but never drops under 0.05: holding 10 m/s needs only ~0.045, and below 0.05 the auto-brake would stop it.
+		struct Steer { const char* key; float roll, yaw, sign; };
+		const Steer keys[] = {{"RIGHT", 1.0f, 0.0f, 1.0f}, {"E", 0.0f, 1.0f, 1.0f}, {"LEFT", -1.0f, 0.0f, -1.0f}, {"Q", 0.0f, -1.0f, -1.0f}};
+		for (const Steer& k : keys) {
+			Camera cam({0.0f, 31.2f, 0.0f}, {0.0f, 1.0f, 0.0f}, -90.0f, 0.0f);
+			AeroFlight f(cam, {0.0f, 31.2f, 0.0f}, 30.0f);
+			for (int i = 0; i < 2 * 60; ++i) f.step(kDt, FlightInput{});  // settle on the gear
+			f.body.velocity = f.forward() * 10.0f;
+			float yawUnwrapped = f.yaw, prevYaw = f.yaw, vLo = kInf, vHi = -kInf;
+			bool grounded = true;
+			for (int i = 0; i < 2 * 60; ++i) {
+				f.throttle = std::clamp(0.06f + 0.1f * (10.0f - f.speed()), 0.05f, 1.0f);
+				FlightInput in;
+				in.rollAxis = k.roll;
+				in.yawAxis = k.yaw;
+				f.step(kDt, in);
+				yawUnwrapped += wrap180(f.yaw - prevYaw);
+				prevYaw = f.yaw;
+				grounded = grounded && f.onGround();
+				trackMin(vLo, f.speed());
+				trackMax(vHi, f.speed());
+			}
+			const float turned = yawUnwrapped - (-90.0f);
+			check(grounded && vLo > 5.0f && turned * k.sign > 0.0f,
+			      strf("ground steering: %s held 2 s at ~10 m/s %s yaw (%+.1f deg; %.1f..%.1f m/s, on the wheels throughout: %s)",
+			           k.key, k.sign > 0.0f ? "increases" : "decreases", turned, vLo, vHi, grounded ? "yes" : "no"));
+		}
+	}
+	{
 		// 4. bankLimitDeg = 0 switches it off: the key goes straight through and a 2 s hold passes 90 deg.
 		const RollRun r = flyRollHold(-1.0f, 2.0f, 0.0f, 2.0f, 0.05f, 0.0f, 500.0f);
 		check(r.trimOk && r.maxBank > 90.0f && r.shapeDiff == 0.0f,
@@ -1559,6 +1682,15 @@ void test_physics_laws() {
 		check(t.ok && pErr <= 0.01f * pPeak && rErr <= 0.01f * rPeak && qErr <= 0.01f * std::max(qPeak, 1e-3f),
 		      strf("mirror symmetry: full LEFT vs RIGHT aileron, roll and yaw rates equal and opposite, pitch equal, within 1%% "
 		           "(roll %.2e of %.3f, yaw %.2e of %.3f, pitch %.2e of %.3f rad/s)", pErr, pPeak, rErr, rPeak, qErr, qPeak));
+	}
+
+	// 9. Inertia is realizable (review regression): for any real mass distribution each principal moment is at most
+	// the sum of the other two (equality only for a flat lamina). The trainer once had 4500 + 5000 < 11000.
+	{
+		const glm::vec3 I = trainer.inertia;
+		check(I.x <= I.y + I.z && I.y <= I.x + I.z && I.z <= I.x + I.y,
+		      strf("inertia is realizable: each principal moment <= the sum of the other two "
+		           "(roll %.0f, yaw %.0f, pitch %.0f kg m^2)", I.x, I.y, I.z));
 	}
 
 	// 8. Static gear equilibrium: parked and settled for 5 s, the gear's vertical force carries the weight within
