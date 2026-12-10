@@ -1301,6 +1301,282 @@ void test_aero_flight_scenarios() {
 	}
 }
 
+// ---------------------------------------------------------------------------
+// [physics laws] The model against textbook mechanics rather than tuning targets. aero:: directly, wind 0
+// and the ground far below unless noted, dt = 1/60 per call (the model substeps at 1/240 s). A failure here
+// is reported to leader and physicist with its numbers; the bounds are never tuned to pass.
+// ---------------------------------------------------------------------------
+namespace {
+
+const double kStdG = 9.80665;  // standard gravity
+
+// Translational kinetic + potential + rotational kinetic energy (principal axes), in double.
+double mechanicalEnergy(const aero::AircraftDef& def, const aero::BodyState& s) {
+	const glm::dvec3 v(s.velocity), w(s.angularVelocity), I(def.inertia);
+	return 0.5 * def.mass * glm::dot(v, v) + def.mass * kStdG * s.position.y + 0.5 * glm::dot(I * w, w);
+}
+
+// An aircraft with nothing but mass and inertia: no surfaces, no gear, no thrust.
+aero::AircraftDef bareBody() {
+	aero::AircraftDef def;
+	def.mass = 2400.0f;
+	def.inertia = aero::AircraftDef::trainer().inertia;
+	def.surfaces.clear();
+	def.gear.clear();
+	def.maxThrust = 0.0f;
+	return def;
+}
+
+struct BodyHistory {
+	std::vector<float> alpha, beta, airspeed;
+	std::vector<glm::vec3> omega;
+};
+
+// From trim at 80 m/s, 1000 m, heading yawDeg: 10 s of mixed aileron, elevator and rudder inputs.
+BodyHistory flyManoeuvre(const aero::AircraftDef& def, float yawDeg) {
+	const aero::Trim t = aero::trimLevel(def, 80.0f, 1000.0f);
+	aero::BodyState s = aero::trimmedState(def, t, 80.0f, {0.0f, 1000.0f, 0.0f}, yawDeg);
+	BodyHistory h;
+	for (int i = 0; i < 10 * 60; ++i) {
+		const float ts = i * kDt;
+		aero::Controls c = controlsFor(t);
+		c.aileron = ts < 1.0f ? 0.5f : (ts < 2.0f ? -0.3f : 0.0f);
+		c.elevator = t.elevator + (ts > 3.0f && ts < 4.5f ? 0.3f : 0.0f);
+		c.rudder = ts > 5.0f && ts < 6.0f ? 0.4f : (ts > 7.0f && ts < 7.5f ? -0.6f : 0.0f);
+		const aero::ForceReport r = aero::step(def, s, c, aero::Environment{}, kDt);
+		h.alpha.push_back(r.alphaDeg);
+		h.beta.push_back(r.betaDeg);
+		h.airspeed.push_back(r.airspeed);
+		h.omega.push_back(s.angularVelocity);
+	}
+	return h;
+}
+
+}  // namespace
+
+void test_physics_laws() {
+	std::printf("[physics laws]\n");
+	const aero::AircraftDef trainer = aero::AircraftDef::trainer();
+	const float W = trainer.mass * (float)kStdG;
+
+	// 1. Free fall: no forces but gravity, 3 s. The integrator is semi-implicit Euler (v += a h, then x += v h) on
+	// purpose: it is symplectic, so the undamped gear springs keep their energy (leader's ruling). Its velocity is
+	// exact under constant acceleration, and its position is first order: over n substeps
+	// dy = -g t^2/2 (1 + 1/n). So the checks pin the method down instead of a fixed bound:
+	//   vy exact (<= 0.01%); the dy error equals the predicted -g t^2 / (2n) within 2%; and doubling n halves it.
+	// The model substeps at 1/240 s or finer, equal steps per call: frame dt 1/60 gives n = 720. Halving the FRAME
+	// dt to 1/120 would not change n (still 1/240 substeps), so the convergence run uses dt 1/480: one 1/480 s
+	// substep per call, n = 1440.
+	{
+		const aero::AircraftDef def = bareBody();
+		const double t = 3.0, exactDy = -0.5 * kStdG * t * t, exactVy = -kStdG * t;
+		struct Fall { double vyErr, dyErr, predicted; int n; };
+		auto fall = [&](int callsPerSecond) {
+			aero::BodyState s;  // at the origin, at rest; the ground is far below
+			const float dt = 1.0f / callsPerSecond;
+			const int perCall = std::max(1, (int)std::ceil(dt * 240.0f - 1e-4f));
+			for (int i = 0; i < 3 * callsPerSecond; ++i) aero::step(def, s, aero::Controls{}, aero::Environment{}, dt);
+			const int n = 3 * callsPerSecond * perCall;
+			return Fall{s.velocity.y / exactVy - 1.0, s.position.y - exactDy, -0.5 * kStdG * t * t / n, n};
+		};
+		const Fall a = fall(60), b = fall(480);
+		check(std::fabs(a.vyErr) <= 1e-4 && std::fabs(b.vyErr) <= 1e-4,
+		      strf("free fall: vy = -g t exactly after 3 s, within 0.01%% (%+.5f%% at n %d, %+.5f%% at n %d)",
+		           100.0 * a.vyErr, a.n, 100.0 * b.vyErr, b.n));
+		check(std::fabs(a.dyErr / a.predicted - 1.0) <= 0.02,
+		      strf("free fall: dy error = the first-order truncation -g t^2 / (2n) within 2%% (%.5f vs %.5f m at n %d)",
+		           a.dyErr, a.predicted, a.n));
+		const double ratio = a.dyErr / b.dyErr;
+		check(ratio >= 1.9 && ratio <= 2.1,
+		      strf("free fall: first-order convergence, doubling n halves the dy error (ratio %.4f, n %d -> %d; "
+		           "%.5f -> %.5f m)", ratio, a.n, b.n, a.dyErr, b.dyErr));
+	}
+
+	// 2. Lift does no work. The trainer with every drag term zeroed and no thrust: lift is perpendicular to each
+	// surface's local flow, so kinetic + potential + rotational energy is conserved through 30 s of control
+	// inputs that stay below the stall. Drift is measured against the initial kinetic energy (1/2 m V0^2), not
+	// the total, so the arbitrary height datum can't hide it; < 1%. No surface may stall (the flat plate drags).
+	{
+		aero::AircraftDef def = trainer;
+		for (aero::Surface& srf : def.surfaces) { srf.foil.cd0 = 0.0f; srf.foil.inducedK = 0.0f; }
+		def.maxThrust = 0.0f;
+		const aero::Trim t = aero::trimLevel(trainer, 80.0f, 2000.0f);
+		aero::BodyState s = aero::trimmedState(def, t, 80.0f, {0.0f, 2000.0f, 0.0f}, 0.0f);
+		const double e0 = mechanicalEnergy(def, s), ke0 = 0.5 * def.mass * 80.0 * 80.0;
+		double drift = 0.0;
+		bool stalled = false;
+		float maxAlpha = 0.0f;
+		for (int i = 0; i < 30 * 60; ++i) {
+			const float ts = i * kDt;
+			aero::Controls c;
+			c.elevator = t.elevator + 0.15f * std::sin(2.0f * 3.14159265f * ts / 7.0f);
+			c.aileron = 0.3f * std::sin(2.0f * 3.14159265f * ts / 5.0f);
+			c.rudder = 0.3f * std::sin(2.0f * 3.14159265f * ts / 3.0f);
+			const aero::ForceReport r = aero::step(def, s, c, aero::Environment{}, kDt);
+			for (size_t k = 0; k < r.surfaces.size(); ++k) {
+				stalled = stalled || r.surfaces[k].stalled;
+				if (def.surfaces[k].foil.clAlpha > 0.0f) trackMax(maxAlpha, std::fabs(r.surfaces[k].alphaDeg));
+			}
+			drift = std::max(drift, std::fabs(mechanicalEnergy(def, s) - e0));
+		}
+		check(t.ok && !stalled && drift < 0.01 * ke0,
+		      strf("lift does no work: drag-free, thrust-free trainer conserves 1/2mv^2 + mgh + 1/2 w.Iw over 30 s of "
+		           "inputs, drift < 1%% of 1/2 m V0^2 (max drift %.3f%% = %.0f J; %.4f%% of the total; stalled %d, "
+		           "max |alpha| %.1f deg)", 100.0 * drift / ke0, drift, 100.0 * drift / e0, (int)stalled, maxAlpha));
+	}
+
+	// 3. Torque-free rigid body: the trainer's inertia spun at w0 = (1.0, 0.3, 2.0) rad/s with nothing acting
+	// but gravity at the CG. Over 20 s the world angular momentum R (I w) and 1/2 w.Iw stay within 0.1% (leader's
+	// ruling: the world-frame-L integrator holds ~0.01%; the old body-frame explicit Euler drifted 0.87% / 1.81%).
+	{
+		const aero::AircraftDef def = bareBody();
+		aero::BodyState s;
+		s.orientation = aero::orientationFromEuler(20.0f, 10.0f, 5.0f);
+		s.angularVelocity = {1.0f, 0.3f, 2.0f};
+		const glm::dvec3 I(def.inertia);
+		auto momentum = [&](const aero::BodyState& b) { return glm::dvec3(b.orientation * glm::vec3(I * glm::dvec3(b.angularVelocity))); };
+		auto rotKE = [&](const aero::BodyState& b) { const glm::dvec3 w(b.angularVelocity); return 0.5 * glm::dot(I * w, w); };
+		const glm::dvec3 L0 = momentum(s);
+		const double k0 = rotKE(s);
+		double lErr = 0.0, kErr = 0.0;
+		for (int i = 0; i < 20 * 60; ++i) {
+			aero::step(def, s, aero::Controls{}, aero::Environment{}, kDt);
+			lErr = std::max(lErr, glm::length(momentum(s) - L0) / glm::length(L0));
+			kErr = std::max(kErr, std::fabs(rotKE(s) - k0) / k0);
+		}
+		check(lErr < 0.001, strf("torque-free body: world angular momentum conserved within 0.1%% over 20 s (max |dL|/|L0| %.4f%%)", 100.0 * lErr));
+		check(kErr < 0.001, strf("torque-free body: rotational kinetic energy conserved within 0.1%% over 20 s (max %.4f%%)", 100.0 * kErr));
+	}
+
+	// 4. Level turn: trainer at 80 m/s, 1000 m, 30 deg bank, altitude held by the elevator, speed by the throttle,
+	// sideslip nulled by the rudder (a closed-loop pilot on aero::step). Over the steady 30..60 s the turn rate is
+	// g tan(phi) / V within 10% and the load factor 1 / cos(phi) within 5%, using the bank and speed flown.
+	{
+		const aero::Trim t = aero::trimLevel(trainer, 80.0f, 1000.0f);
+		aero::BodyState s = aero::trimmedState(trainer, t, 80.0f, {0.0f, 1000.0f, 0.0f}, 0.0f);
+		aero::Controls c = controlsFor(t);
+		aero::ForceReport r = aero::computeForces(trainer, s, c, aero::Environment{});
+		float hInt = 0.0f, vInt = 0.0f, prevHeading = std::atan2(s.velocity.z, s.velocity.x), headingAt30 = 0.0f;
+		double turned = 0.0, bankSum = 0.0, vSum = 0.0, nSum = 0.0, altDev = 0.0;
+		int n = 0;
+		for (int i = 1; i <= 60 * 60; ++i) {
+			const float phi = bankDeg(s);
+			c.aileron = std::clamp(0.04f * (30.0f - phi) - 0.01f * glm::degrees(s.angularVelocity.x), -1.0f, 1.0f);
+			const float hErr = 1000.0f - s.position.y;
+			hInt += hErr * kDt;
+			c.elevator = std::clamp(t.elevator + 0.004f * hErr - 0.02f * s.velocity.y + 0.0008f * hInt
+			                            - 0.1f * s.angularVelocity.z, -1.0f, 1.0f);
+			const float vErr = 80.0f - r.airspeed;
+			vInt += vErr * kDt;
+			c.throttle = std::clamp(t.throttle + 0.05f * vErr + 0.01f * vInt, 0.0f, 1.0f);
+			c.rudder = std::clamp(0.1f * r.betaDeg, -1.0f, 1.0f);
+			r = aero::step(trainer, s, c, aero::Environment{}, kDt);
+			const float heading = std::atan2(s.velocity.z, s.velocity.x);
+			turned += wrap180(glm::degrees(heading - prevHeading));
+			prevHeading = heading;
+			if (i == 30 * 60) headingAt30 = (float)turned;
+			if (i > 30 * 60) {
+				bankSum += bankDeg(s);
+				vSum += r.airspeed;
+				nSum += glm::length(r.force - r.gravity) / W;
+				altDev = std::max(altDev, (double)std::fabs(s.position.y - 1000.0f));
+				++n;
+			}
+		}
+		const double phi = bankSum / n, V = vSum / n, nLoad = nSum / n;
+		const double rate = (turned - headingAt30) / 30.0;
+		const double wantRate = glm::degrees(kStdG * std::tan(glm::radians(phi)) / V), wantN = 1.0 / std::cos(glm::radians(phi));
+		const bool held = std::fabs(phi - 30.0) < 1.0 && std::fabs(V - 80.0) < 1.0 && altDev < 10.0;
+		check(held && std::fabs(rate / wantRate - 1.0) < 0.10,
+		      strf("level turn: turn rate = g tan(phi)/V within 10%% (%.3f vs %.3f deg/s at bank %.2f, %.2f m/s; nominal 4.05; "
+		           "altitude within %.1f m)", rate, wantRate, phi, V, altDev));
+		check(held && std::fabs(nLoad / wantN - 1.0) < 0.05,
+		      strf("level turn: load factor = 1/cos(phi) within 5%% (%.4f vs %.4f)", nLoad, wantN));
+	}
+
+	// 5. Galilean invariance: flying at v + w through wind w is flying at v through still air. Aerodynamic force
+	// (everything but gravity) and torque agree within 1e-4 relative, airborne, controls deflected, rotating.
+	{
+		aero::BodyState still;
+		still.position = {0.0f, 1500.0f, 0.0f};
+		still.orientation = aero::orientationFromEuler(20.0f, 5.0f, -15.0f);
+		still.velocity = {60.0f, -4.0f, 25.0f};
+		still.angularVelocity = {0.3f, -0.1f, 0.2f};
+		aero::Controls c;
+		c.throttle = 0.6f;
+		c.aileron = 0.3f;
+		c.elevator = -0.2f;
+		c.rudder = 0.4f;
+		const glm::vec3 wind{12.0f, 3.0f, -8.0f};
+		aero::BodyState moving = still;
+		moving.velocity += wind;
+		aero::Environment windy;
+		windy.wind = wind;
+		const aero::ForceReport a = aero::computeForces(trainer, still, c, aero::Environment{});
+		const aero::ForceReport b = aero::computeForces(trainer, moving, c, windy);
+		const glm::vec3 fa = a.force - a.gravity, fb = b.force - b.gravity;
+		const float fErr = glm::length(fb - fa) / glm::length(fa), tErr = glm::length(b.torque - a.torque) / glm::length(a.torque);
+		check(fErr < 1e-4f && tErr < 1e-4f && !a.onGround,
+		      strf("Galilean invariance: velocity v+w in wind w = velocity v in still air (force %.2e, torque %.2e relative; "
+		           "|F| %.0f N, |tau| %.0f N m)", fErr, tErr, glm::length(fa), glm::length(a.torque)));
+	}
+
+	// 6. Rotational invariance: the same 10 s manoeuvre started at yaw -90 and at yaw 30 gives the same body-frame
+	// history (alpha, beta in deg, omega in rad/s, airspeed in m/s) within 1e-3.
+	{
+		const BodyHistory a = flyManoeuvre(trainer, -90.0f), b = flyManoeuvre(trainer, 30.0f);
+		float worst = 0.0f;
+		for (size_t i = 0; i < a.alpha.size(); ++i) {
+			trackMax(worst, std::fabs(a.alpha[i] - b.alpha[i]));
+			trackMax(worst, std::fabs(a.beta[i] - b.beta[i]));
+			trackMax(worst, std::fabs(a.airspeed[i] - b.airspeed[i]));
+			trackMax(worst, glm::length(a.omega[i] - b.omega[i]));
+		}
+		check(worst <= 1e-3f, strf("rotational invariance: yaw -90 and yaw 30 fly identical body-frame histories for 10 s "
+		                           "(max difference %.2e)", worst));
+	}
+
+	// 7. Mirror symmetry: full LEFT and full RIGHT aileron from trim at 80 m/s, 1000 m, for 2 s. Roll and yaw rates
+	// are equal and opposite, pitch rate equal, within 1% of each rate's peak.
+	{
+		const aero::Trim t = aero::trimLevel(trainer, 80.0f, 1000.0f);
+		aero::BodyState left = aero::trimmedState(trainer, t, 80.0f, {0.0f, 1000.0f, 0.0f}, 0.0f), right = left;
+		aero::Controls cl = controlsFor(t), cr = controlsFor(t);
+		cl.aileron = -1.0f;
+		cr.aileron = 1.0f;
+		float pPeak = 0.0f, rPeak = 0.0f, qPeak = 0.0f, pErr = 0.0f, rErr = 0.0f, qErr = 0.0f;
+		for (int i = 0; i < 2 * 60; ++i) {
+			aero::step(trainer, left, cl, aero::Environment{}, kDt);
+			aero::step(trainer, right, cr, aero::Environment{}, kDt);
+			const glm::vec3 wl = left.angularVelocity, wr = right.angularVelocity;
+			trackMax(pPeak, std::fabs(wr.x));
+			trackMax(rPeak, std::fabs(wr.y));
+			trackMax(qPeak, std::fabs(wr.z));
+			trackMax(pErr, std::fabs(wl.x + wr.x));
+			trackMax(rErr, std::fabs(wl.y + wr.y));
+			trackMax(qErr, std::fabs(wl.z - wr.z));
+		}
+		check(t.ok && pErr <= 0.01f * pPeak && rErr <= 0.01f * rPeak && qErr <= 0.01f * std::max(qPeak, 1e-3f),
+		      strf("mirror symmetry: full LEFT vs RIGHT aileron, roll and yaw rates equal and opposite, pitch equal, within 1%% "
+		           "(roll %.2e of %.3f, yaw %.2e of %.3f, pitch %.2e of %.3f rad/s)", pErr, pPeak, rErr, rPeak, qErr, qPeak));
+	}
+
+	// 8. Static gear equilibrium: parked and settled for 5 s, the gear's vertical force carries the weight within
+	// 0.5% and the net torque about the CG is under 1% of W x 1 m.
+	{
+		aero::BodyState s = parked(trainer);
+		aero::Controls c;
+		c.brake = 1.0f;
+		for (int i = 0; i < 2 * 60; ++i) aero::step(trainer, s, c, groundAt(kSurface), kDt);
+		const aero::ForceReport r = aero::computeForces(trainer, s, c, groundAt(kSurface));
+		const float nErr = r.gear.y / W - 1.0f, tau = glm::length(r.torque);
+		check(r.onGround && std::fabs(nErr) < 0.005f && tau < 0.01f * W,
+		      strf("static gear equilibrium: gear normal force = W within 0.5%%, |torque| < 1%% of W x 1 m "
+		           "(%.1f vs %.1f N, %+.3f%%; |tau| %.1f N m, limit %.1f; pitch %.1f N m)",
+		           r.gear.y, W, 100.0f * nErr, tau, 0.01f * W, r.torque.z));
+	}
+}
+
 int main() {
 	std::printf("Running vecEngine unit tests...\n\n");
 
@@ -1319,6 +1595,7 @@ int main() {
 	test_aero_robustness();
 	test_aero_flight_adapter();
 	test_aero_flight_scenarios();
+	test_physics_laws();
 
 	std::printf("\n%d/%d checks passed\n", totalChecks - failedChecks, totalChecks);
 	return failedChecks == 0 ? 0 : 1;

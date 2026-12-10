@@ -183,13 +183,21 @@ void integrate(const AircraftDef& def, BodyState& s, const ForceReport& r, float
 	const float m = std::max(def.mass, 1e-3f);
 	const glm::vec3 I = glm::max(def.inertia, glm::vec3(1e-3f));
 	s.velocity += r.force / m * h;
-	const glm::vec3 w = s.angularVelocity;
-	s.angularVelocity += (r.torque - glm::cross(w, I * w)) / I * h;  // Euler's equations, principal axes
 	s.position += s.velocity * h;
-	// Exact rotation for this substep's (constant) body rate.
-	float rate = glm::length(s.angularVelocity);
-	if (rate > 1e-9f) s.orientation = s.orientation * glm::angleAxis(rate * h, s.angularVelocity / rate);
-	s.orientation = glm::normalize(s.orientation);
+
+	// Rotation: carry angular momentum in the world frame, where dL/dt = torque with no gyroscopic
+	// term to integrate, so a torque-free tumble keeps L exactly. (Explicit Euler on the body-frame
+	// Euler equations spirals outward: |L| drifted 1.3% and KE grew 2.5% over a 60 s tumble.)
+	// Rotate by the midpoint rate: omega recovered from L at the half-rotated attitude.
+	const glm::vec3 L = s.orientation * (I * s.angularVelocity) + (s.orientation * r.torque) * h;
+	auto omegaAt = [&](const glm::quat& q) { return (glm::inverse(q) * L) / I; };
+	auto rotated = [](const glm::quat& q, const glm::vec3& w, float t) {
+		float rate = glm::length(w);
+		return rate > 1e-9f ? glm::normalize(q * glm::angleAxis(rate * t, w / rate)) : q;
+	};
+	const glm::quat half = rotated(s.orientation, omegaAt(s.orientation), 0.5f * h);
+	s.orientation = glm::normalize(rotated(s.orientation, omegaAt(half), h));
+	s.angularVelocity = omegaAt(s.orientation);
 }
 
 // Springs alone cannot stop a hard arrival in the travel they have, so nothing goes deeper than
