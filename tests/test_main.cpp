@@ -949,6 +949,10 @@ void test_aero_flight_adapter() {
 			FlightController fc(camB, {0.0f, 500.0f, 0.0f});
 			fc.throttle = 0.0f;
 			af.aileronTau = fc.aileronTau = tau;
+			// This compares the actuator, so feed it the raw key: bank protection would shape AeroFlight's command
+			// once the bank passes 45 deg, and FlightController has none. With protection on, the lag form on the
+			// shaped command is checked in [AeroFlight scenarios].
+			af.bankLimitDeg = 0.0f;
 
 			// Closed form: from centred, full right held for 9 steps of 1/60.
 			for (int i = 0; i < 9; ++i) {
@@ -1003,6 +1007,300 @@ void test_aero_flight_adapter() {
 	}
 }
 
+// ---------------------------------------------------------------------------
+// [AeroFlight scenarios] End to end through AeroFlight::step with FlightInput only, flown by a scripted
+// keyboard pilot: every key is -1, 0 or +1, and the elevator goes through builder's slew limiter. The pilot
+// has a continuous "brain" (attitude targets) and taps keys toward them. If a check here fails, first rule
+// out the pilot (tune it); only a contract-level property (bounce, skid strike, wrong turn sense) is a bug.
+// ---------------------------------------------------------------------------
+namespace {
+
+float wrap180(float a) {
+	while (a > 180.0f) a -= 360.0f;
+	while (a < -180.0f) a += 360.0f;
+	return a;
+}
+
+struct KeyboardPilot {
+	float elevatorTrim = 0.0f;  // slow integrator: the pilot learns where the elevator needs to sit
+
+	// Taps the pitch keys so the slewed elevator chases what a pitch-attitude hold wants.
+	float pitchKey(const AeroFlight& f, float pitchCmdDeg, float dt) {
+		const float err = pitchCmdDeg - f.pitch;
+		const float q = glm::degrees(f.body.angularVelocity.z);
+		elevatorTrim = std::clamp(elevatorTrim + 0.01f * err * dt, -0.6f, 0.6f);
+		const float want = std::clamp(elevatorTrim + 0.06f * err - 0.03f * q, -1.0f, 1.0f);
+		const float d = want - f.elevatorInput;
+		return d > 0.02f ? 1.0f : (d < -0.02f ? -1.0f : 0.0f);
+	}
+	// Bang-bang roll keys with a deadband and roll-rate lead.
+	float rollKey(const AeroFlight& f, float bankCmdDeg) const {
+		const float e = (bankCmdDeg - f.roll) - 0.12f * glm::degrees(f.body.angularVelocity.x);
+		return e > 1.5f ? 1.0f : (e < -1.5f ? -1.0f : 0.0f);
+	}
+};
+
+bool isWheel(const aero::GearLeg& leg) { return leg.steers || leg.brakingFriction > 0.0f; }
+
+// Depth of the deepest wheel (or skid) contact point below the surface; negative = clearance.
+float deepestContact(const AeroFlight& f, bool skids, const char** which = nullptr) {
+	float deepest = -kInf;
+	for (const aero::GearLeg& leg : f.aircraft.gear) {
+		if (isWheel(leg) == skids) continue;
+		const float depth = f.groundHeight - (f.body.position + f.body.orientation * leg.position).y;
+		if (depth > deepest) {
+			deepest = depth;
+			if (which) *which = leg.name.c_str();
+		}
+	}
+	return deepest;
+}
+
+struct Circuit {
+	int wheels = 0;
+	bool reachedPattern = false, touchedDown = false, stopped = false;
+	float turnYawDeg = NAN, turnMeanBank = NAN, turnAltErr = 0.0f;
+	float approachLo = kInf, approachHi = -kInf;
+	float tdSink = NAN, tdBank = NAN, tdSpeed = NAN, tdTime = NAN;
+	float bounce = 0.0f, stopAfter = NAN;
+	float skidDepth = -kInf;
+	std::string skidName = "-", skidPhase = "-";
+	bool finite = true;
+	float shapeDiff = 0.0f;  // max |rollCommand - rollAxis| on the ground or under 45 deg of bank
+};
+
+// Takeoff from the runway threshold, climb to 150 m AGL, 20 s right turn at 30 deg bank holding altitude,
+// roll out, idle descent at about 60 m/s, flare, and let the idle auto-brake stop it.
+Circuit flyCircuit() {
+	enum Phase { Takeoff, Climb, Level, Turn, Rollout, Descend, Flare, Rollout2, Done };
+	const char* names[] = {"takeoff", "climb", "level", "turn", "rollout", "descend", "flare", "landing roll", "done"};
+	const float groundY = 30.0f;  // BLACKBOX's GROUND; the CG rests 1.2 m above it
+	Camera cam({0.0f, groundY + 1.2f, -95.0f}, {0.0f, 1.0f, 0.0f}, -90.0f, 0.0f);
+	AeroFlight f(cam, {0.0f, groundY + 1.2f, -95.0f}, groundY);
+	KeyboardPilot pilot;
+	Circuit c;
+	for (const aero::GearLeg& leg : f.aircraft.gear) c.wheels += isWheel(leg) ? 1 : 0;
+
+	Phase phase = Takeoff;
+	float t = 0.0f, phaseT = 0.0f, yawUnwrapped = f.yaw, prevYaw = f.yaw, turnStartYaw = 0.0f, bankSum = 0.0f;
+	float prevVy = 0.0f;
+	int bankN = 0;
+	for (int i = 0; i < 400 * 60 && phase != Done && c.finite; ++i) {
+		FlightInput in;
+		const float agl = -deepestContact(f, false);  // lowest wheel above the surface
+		const float V = f.lastReport.airspeed, vy = f.body.velocity.y;
+		if (i == 0) in.throttlePreset = 8;  // key 9: full power
+		Phase next = phase;
+		switch (phase) {
+		case Takeoff:  // pull above 40 m/s, holding about 10 deg of rotation, until airborne
+			if (V > 40.0f && f.pitch < 10.0f) in.pitchAxis = 1.0f;
+			if (!f.onGround() && agl > 5.0f) next = Climb;
+			break;
+		case Climb:
+			in.pitchAxis = pilot.pitchKey(f, std::clamp(8.0f + 0.5f * (V - 65.0f), agl < 15.0f ? 8.0f : 0.0f, 12.0f), kDt);
+			in.rollAxis = pilot.rollKey(f, 0.0f);
+			if (agl > 140.0f) { next = Level; in.throttlePreset = 3; }  // key 4: cruise
+			c.reachedPattern = next == Level;
+			break;
+		case Level: case Turn: case Rollout:
+			in.pitchAxis = pilot.pitchKey(f, std::clamp(2.0f + 0.15f * (150.0f - agl) - vy, -8.0f, 12.0f), kDt);
+			in.rollAxis = pilot.rollKey(f, phase == Turn ? 30.0f : 0.0f);
+			if (phase == Turn) {
+				c.turnAltErr = std::max(c.turnAltErr, std::fabs(agl - 150.0f));
+				bankSum += f.roll;
+				++bankN;
+			}
+			if (phase == Level && phaseT > 10.0f) { next = Turn; turnStartYaw = yawUnwrapped; }
+			if (phase == Turn && phaseT > 20.0f) {
+				next = Rollout;
+				c.turnYawDeg = yawUnwrapped - turnStartYaw;
+				c.turnMeanBank = bankSum / bankN;
+			}
+			if (phase == Rollout && phaseT > 5.0f) { next = Descend; in.throttlePreset = 0; }  // key 1: idle
+			break;
+		case Descend:  // pitch for 60 m/s, never climbing
+			in.pitchAxis = pilot.pitchKey(f, std::clamp(-3.0f + 0.8f * (V - 60.0f), -12.0f, 0.0f), kDt);
+			in.rollAxis = pilot.rollKey(f, 0.0f);
+			if (agl < 100.0f && agl > 10.0f) { trackMin(c.approachLo, V); trackMax(c.approachHi, V); }
+			if (agl < 8.0f) next = Flare;
+			break;
+		case Flare:  // sink rate proportional to height, wings level
+			in.pitchAxis = pilot.pitchKey(f, std::clamp(f.pitch + 2.0f * (-(0.5f + 0.25f * agl) - vy), -5.0f, 12.0f), kDt);
+			in.rollAxis = pilot.rollKey(f, 0.0f);
+			break;
+		case Rollout2:  // hands off, throttle idle: the auto-brake does the rest
+			c.bounce = std::max(c.bounce, agl);
+			if (f.speed() < 0.5f) { c.stopped = true; c.stopAfter = t - c.tdTime; next = Done; }
+			if (t - c.tdTime > 60.0f) next = Done;
+			break;
+		default:
+			break;
+		}
+		if ((phase == Descend || phase == Flare) && deepestContact(f, false) > 0.0f) {
+			next = Rollout2;
+			c.touchedDown = true;
+			c.tdTime = t;
+			c.tdSink = std::max(-prevVy, -vy);
+			c.tdBank = f.roll;
+			c.tdSpeed = V;
+		}
+
+		const bool unprotected = f.onGround() || std::fabs(f.roll) < 45.0f;
+		f.step(kDt, in);
+		if (unprotected) trackMax(c.shapeDiff, std::fabs(f.rollCommand - in.rollAxis));
+		t += kDt;
+		phaseT += kDt;
+		yawUnwrapped += wrap180(f.yaw - prevYaw);
+		prevYaw = f.yaw;
+		prevVy = vy;
+		c.finite = allFinite(f.body);
+		const char* skid = "-";
+		const float depth = deepestContact(f, true, &skid);
+		if (depth > c.skidDepth) {
+			c.skidDepth = depth;
+			c.skidName = skid;
+			c.skidPhase = names[phase];
+		}
+		if (next != phase) { phase = next; phaseT = 0.0f; }
+	}
+	return c;
+}
+
+// Start altitude for the 15 s bank holds: high enough that a 60 deg bank, hands-off, can't reach the ground.
+const float kRollHoldAlt = 2500.0f;
+
+struct RollRun {
+	bool trimOk = false, finite = true, hitGround = false;
+	float maxBank = 0.0f;                         // max |bank| over the whole run
+	float bankAtRelease = NAN, yawAtRelease = NAN, yawEnd = NAN;
+	float rightwardAfter = 0.0f;                  // largest one-step rightward yaw change after the hold
+	float maxSpeed = 0.0f, minAGL = kInf;
+	float lastLo = kInf, lastHi = -kInf;          // |bank| over the last 5 s of the hold
+	float prevPP = NAN;                           // |bank| peak-to-peak over the 5 s before that
+	float cmdAfterMin = kInf;                     // rollCommand * key-after, while still banked against it
+	float levelAfterS = NAN;                      // seconds of the `after` key until the wings pass level
+	float lagErr = 0.0f;                          // actuator vs cmd = rollCommand * max with the exp lag
+	float shapeDiff = 0.0f;                       // max |rollCommand - rollAxis|
+};
+
+// From trim at 80 m/s at `altitude` over BLACKBOX's ground (30 m), heading -Z: roll key `key` held for holdS,
+// then `after` until totalS. Hands off otherwise: elevator 0, throttle at the trim setting.
+RollRun flyRollHold(float key, float holdS, float after, float totalS, float tau, float bankLimitDeg, float altitude) {
+	Camera cam({0.0f, altitude, 0.0f}, {0.0f, 1.0f, 0.0f}, -90.0f, 0.0f);
+	AeroFlight f(cam, {0.0f, altitude, 0.0f}, 30.0f);
+	f.aileronTau = tau;
+	f.bankLimitDeg = bankLimitDeg;
+	const aero::Trim t = aero::trimLevel(f.aircraft, 80.0f, altitude);
+	f.body = aero::trimmedState(f.aircraft, t, 80.0f, {0.0f, altitude, 0.0f}, -90.0f);
+	f.throttle = t.throttle;
+	RollRun r;
+	r.trimOk = t.ok;
+	float yawUnwrapped = f.yaw, prevYaw = f.yaw, prevLo = kInf, prevHi = -kInf;
+	const int holdN = (int)std::lround(holdS * 60.0f), totalN = (int)std::lround(totalS * 60.0f);
+	for (int i = 1; i <= totalN; ++i) {
+		FlightInput in;
+		in.rollAxis = i <= holdN ? key : after;
+		const float measBefore = f.aileronMeasDeg, rollBefore = f.roll, yawBefore = yawUnwrapped;
+		f.step(kDt, in);
+		const float cmd = f.rollCommand * f.maxAileronDeg;
+		const float wantMeas = measBefore + (cmd - measBefore) * (1.0f - std::exp(-kDt / tau));
+		trackMax(r.lagErr, std::fabs(f.aileronCmdDeg - cmd) + std::fabs(f.aileronMeasDeg - wantMeas));
+		trackMax(r.shapeDiff, std::fabs(f.rollCommand - in.rollAxis));
+		yawUnwrapped += wrap180(f.yaw - prevYaw);
+		prevYaw = f.yaw;
+		const float bank = std::fabs(f.roll), ts = i * kDt;
+		trackMax(r.maxBank, bank);
+		trackMax(r.maxSpeed, f.lastReport.airspeed);
+		trackMin(r.minAGL, f.altitudeAGL());
+		r.hitGround = r.hitGround || f.onGround();
+		r.finite = r.finite && allFinite(f.body);
+		if (i == holdN) { r.bankAtRelease = f.roll; r.yawAtRelease = yawUnwrapped; }
+		if (i <= holdN && ts > holdS - 5.0f) { trackMin(r.lastLo, bank); trackMax(r.lastHi, bank); }
+		if (i <= holdN && ts > holdS - 10.0f && ts <= holdS - 5.0f) { trackMin(prevLo, bank); trackMax(prevHi, bank); }
+		if (i > holdN) {
+			trackMax(r.rightwardAfter, yawUnwrapped - yawBefore);
+			if (after != 0.0f && rollBefore * after < 0.0f) trackMin(r.cmdAfterMin, f.rollCommand * after);
+			if (after != 0.0f && std::isnan(r.levelAfterS) && f.roll * after >= 0.0f) r.levelAfterS = (i - holdN) * kDt;
+		}
+	}
+	r.yawEnd = yawUnwrapped;
+	r.prevPP = prevHi - prevLo;
+	return r;
+}
+
+}  // namespace
+
+void test_aero_flight_scenarios() {
+	std::printf("[AeroFlight scenarios]\n");
+	{
+		const Circuit c = flyCircuit();
+		check(c.reachedPattern && c.turnYawDeg > 0.0f,
+		      strf("circuit: RIGHT key banks right and the aircraft turns right, yaw increasing "
+		           "(%+.1f deg in 20 s at a mean bank of %.1f, altitude held within %.1f m)",
+		           c.turnYawDeg, c.turnMeanBank, c.turnAltErr));
+		check(c.approachLo >= 55.0f && c.approachHi <= 65.0f,
+		      strf("circuit: idle approach flown at 55..65 m/s from 100 to 10 m AGL (%.1f..%.1f m/s)", c.approachLo, c.approachHi));
+		check(c.touchedDown && c.tdSink < 3.0f && std::fabs(c.tdBank) < 10.0f,
+		      strf("circuit: touchdown sink < 3 m/s, wings within 10 deg of level (sink %.2f m/s, bank %+.1f, at %.1f m/s)",
+		           c.tdSink, c.tdBank, c.tdSpeed));
+		check(c.wheels == 3 && c.touchedDown && c.skidDepth <= 0.0f,
+		      strf("circuit: only the %d wheels ever touch, no skid contact takeoff to stop "
+		           "(closest skid %s, %.3f m clearance, during %s)",
+		           c.wheels, c.skidName.c_str(), -c.skidDepth, c.skidPhase.c_str()));
+		check(c.touchedDown && c.bounce <= 2.0f,
+		      strf("circuit: no bounce higher than 2 m after first contact (lowest wheel rose to %.2f m)", c.bounce));
+		check(c.stopped && c.finite,
+		      strf("circuit: throttle idle, the auto-brake stops it (< 0.5 m/s) inside 60 s of touchdown (%.1f s)", c.stopAfter));
+		check(c.touchedDown && c.shapeDiff == 0.0f,
+		      strf("circuit: bank protection leaves the roll keys alone on the ground and under 45 deg "
+		           "(max |rollCommand - key| %.3f)", c.shapeDiff));
+	}
+
+	// Bank protection (AeroFlight::bankLimitDeg, 60 by default): a held roll key settles at 60 +-5 deg, release
+	// leaves the bank, the opposite key rolls out at full rate, and the actuator lag still runs on the shaped command.
+	{
+		// 1. LEFT held 2 s from trim at 80 m/s, 500 m, then hands off for 10 s.
+		const RollRun r = flyRollHold(-1.0f, 2.0f, 0.0f, 12.0f, 0.05f, 60.0f, 500.0f);
+		check(r.trimOk && r.finite && r.maxBank <= 65.0f,
+		      strf("bank protection: LEFT held 2 s never passes 65 deg (max %.1f; %.1f at release)", r.maxBank, r.bankAtRelease));
+		check(r.trimOk && r.yawEnd < r.yawAtRelease && r.rightwardAfter <= 0.0f && !r.hitGround && r.maxSpeed < 139.0f,
+		      strf("LEFT held 2 s then released: heading moves left for 10 s, no ground impact, under Vmax 139 m/s "
+		           "(yaw %.1f -> %.1f; lowest %.0f m AGL; max %.1f m/s)", r.yawAtRelease, r.yawEnd, r.minAGL, r.maxSpeed));
+	}
+	{
+		// 2. LEFT held 15 s settles at 55..65 deg with no swing over +-5 deg in the last 5 s; then RIGHT rolls out
+		// at full rate: rollCommand exactly +1 while still banked left, wings level inside 1 s.
+		const RollRun r = flyRollHold(-1.0f, 15.0f, 1.0f, 16.0f, 0.05f, 60.0f, kRollHoldAlt);
+		check(r.trimOk && r.finite && !r.hitGround && r.lastLo >= 55.0f && r.lastHi <= 65.0f && r.lastHi - r.lastLo <= 10.0f,
+		      strf("bank protection: LEFT held 15 s settles in 55..65 deg, swing <= +-5 over the last 5 s "
+		           "(|bank| %.1f..%.1f over 10..15 s, max %.1f)", r.lastLo, r.lastHi, r.maxBank));
+		check(r.trimOk && r.cmdAfterMin >= 1.0f - 1e-6f && r.levelAfterS <= 1.0f,
+		      strf("bank protection: the opposite key rolls out at full rate (min rollCommand %.3f while banked left; "
+		           "wings level after %.2f s)", r.cmdAfterMin, r.levelAfterS));
+		check(r.lagErr <= 1e-4f,
+		      strf("bank protection: aileron actuator still lags the shaped command with the exp form "
+		           "(cmd = rollCommand * max; max error %.2e deg)", r.lagErr));
+	}
+	{
+		// 3. The same 15 s hold on a failing actuator (tau 0.6): bounded at 75 deg and settled, not diverging.
+		const RollRun r = flyRollHold(-1.0f, 15.0f, 0.0f, 15.0f, 0.6f, 60.0f, kRollHoldAlt);
+		check(r.trimOk && r.finite && !r.hitGround && r.maxBank <= 75.0f && r.lastLo >= 55.0f && r.lastHi <= 65.0f
+		          && r.lastHi - r.lastLo <= r.prevPP + 0.5f,
+		      strf("bank protection, failing actuator tau 0.6: LEFT held 15 s stays under 75 deg and settles, no divergence "
+		           "(max %.1f; |bank| %.1f..%.1f over 10..15 s, swing %.1f vs %.1f over 5..10 s)",
+		           r.maxBank, r.lastLo, r.lastHi, r.lastHi - r.lastLo, r.prevPP));
+		check(r.lagErr <= 1e-4f,
+		      strf("bank protection, tau 0.6: actuator lags the shaped command with the exp form (max error %.2e deg)", r.lagErr));
+	}
+	{
+		// 4. bankLimitDeg = 0 switches it off: the key goes straight through and a 2 s hold passes 90 deg.
+		const RollRun r = flyRollHold(-1.0f, 2.0f, 0.0f, 2.0f, 0.05f, 0.0f, 500.0f);
+		check(r.trimOk && r.maxBank > 90.0f && r.shapeDiff == 0.0f,
+		      strf("bankLimitDeg = 0 turns protection off: rollCommand == rollAxis, a 2 s hold passes 90 deg "
+		           "(max bank %.1f, max |rollCommand - key| %.3f)", r.maxBank, r.shapeDiff));
+	}
+}
+
 int main() {
 	std::printf("Running vecEngine unit tests...\n\n");
 
@@ -1020,6 +1318,7 @@ int main() {
 	test_aero_glide();
 	test_aero_robustness();
 	test_aero_flight_adapter();
+	test_aero_flight_scenarios();
 
 	std::printf("\n%d/%d checks passed\n", totalChecks - failedChecks, totalChecks);
 	return failedChecks == 0 ? 0 : 1;

@@ -44,6 +44,7 @@ Ranked by likely impact; source review only, no frame-time measurements.
 - Wind is uniform: no gusts or gradient.
 - `step()` clamps dt to 0.25 s and uses equal substeps, not an accumulator.
 - Aero geometry is a 10.2 m-span T-6, but the contact points match the 5.6 m visual box plane.
+- Bank protection is aileron-only; a hard pull in a steep bank can still stall a panel (no AoA protection).
 - `trimLevel` solves only level, wings-level flight. The elevator stops just short of stall, so a steady 1 g stall is a mush; a real break needs a hard pull, sideslip, or being slow at idle.
 
 Replace the arcade `FlightController::step()` with a rigid-body flight model. Keep the same public
