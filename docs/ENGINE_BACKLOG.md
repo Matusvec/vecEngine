@@ -29,6 +29,23 @@ Ranked by likely impact; source review only, no frame-time measurements.
 12. **Water composites before opaque objects** — [main.cpp:373](/mnt/data/projects/Personal/vecEngine/main.cpp:373). Water disables depth writes, then missiles, balloons, rings and the plane render afterward; submerged geometry can overwrite water without its tint. **Fix:** draw all opaque objects first, then blended water with depth writes disabled.
 ## Aerodynamics (post-BLACKBOX, top priority for the engine)
 
+**Status (2026-12-10):** done 1 (rigid body + surfaces, flying in BLACKBOX through the `AeroFlight` adapter), 3 (headless tunnel, `make tunnel`), 4 (gear model). Open: 2 (JSON definition), 5 (tunnel viewer). The aircraft is defined in C++ (`aero::AircraftDef::trainer()`) for now. The arcade `FlightController` still drives the `flight` game.
+
+**Known simplifications** (physicist, 2026-12-10), candidates for later work:
+- No downwash or ground effect on the tail, so the tail is more effective than a real one (static margin ~0.4 c̄).
+- Fuselage is a drag-only body at the CG. The 13° wing dihedral is effective dihedral standing in for wing-fuselage effects.
+- Spanwise flow is discarded (cosine rule), no sweep. Induced drag is per panel, using the whole-wing K.
+- Airfoils have no Cm0, camber is only cl0, and the stall is symmetric with no hysteresis or dynamic stall.
+- Controls are a whole-surface incidence change: no hinge moments, no separate flap stall.
+- Thrust acts along body X through the CG and responds instantly. No torque, P-factor, slipstream or gyroscopic effects.
+- Gear friction saturates linearly within 0.2 m/s of slip, so there is no true static friction and the aircraft creeps when thrust is below rolling resistance. No friction circle. Flat ground only.
+- The hard floor is a non-physical position correction that eats energy on impacts the springs can't absorb. Nothing detects a crash or damage.
+- Inertia is diagonal. Mass and CG are fixed (no fuel burn). No Mach effects (fine below 160 m/s).
+- Wind is uniform: no gusts or gradient.
+- `step()` clamps dt to 0.25 s and uses equal substeps, not an accumulator.
+- Aero geometry is a 10.2 m-span T-6, but the contact points match the 5.6 m visual box plane.
+- `trimLevel` solves only level, wings-level flight. The elevator stops just short of stall, so a steady 1 g stall is a mush; a real break needs a hard pull, sideslip, or being slow at idle.
+
 Replace the arcade `FlightController::step()` with a rigid-body flight model. Keep the same public
 state (position, yaw/pitch/roll, throttle, aileron lag) so apps and telemetry do not change.
 

@@ -5,7 +5,7 @@
 //   C      fleet overview camera                          R  back to the ramp
 //   Mouse  orbit the camera around the aircraft (stays put)   V / right-click  snap the camera back behind
 //   W/S throttle (1..9 presets, 1 = idle), Up/Down pitch, Left/Right bank (steer on the ground), ESC quit
-//   Q/E rudder, B wheel brakes (they come on by themselves on the ground below the 0.05 idle creep)
+//   Q/E rudder, B wheel brakes (they come on by themselves on the ground below 5% throttle)
 //   Land: line up, idle, let it settle; once stopped at idle it is parked again and SPACE takes off from there.
 //
 // Env: BLACKBOX_TAIL (N101), BLACKBOX_UDP_PORT (5005), BLACKBOX_HOLDS (../../palantir/bridge/holds.json),
@@ -185,7 +185,7 @@ int main() {
 					std::cerr << "BLACKBOX: " << tail << " is HELD by maintenance, take-off refused\n";
 				} else {
 					parked = false;
-					controller.throttle = 0.05f;  // idle creep, just above the auto-brake; the pilot adds power with W and pulls (DOWN) to rotate
+					controller.throttle = 0.10f;  // visible creep (~1.3 m/s after 5 s), above the 0.05 auto-brake; the pilot adds power with W and pulls (DOWN) to rotate
 					controller.unfreeze();
 					std::cerr << "BLACKBOX: " << tail << " rolling\n";
 				}
