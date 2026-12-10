@@ -4,6 +4,12 @@ project(FlightEngine)
 set(CMAKE_CXX_STANDARD 17)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
 
+# Optimised by default. With no build type CMake compiles at -O0, and glm plus the per-frame
+# terrain/grass work then stall the game 50-100 ms every second. Debug: cmake -B build -DCMAKE_BUILD_TYPE=Debug
+if(NOT CMAKE_BUILD_TYPE AND NOT CMAKE_CONFIGURATION_TYPES)
+    set(CMAKE_BUILD_TYPE Release CACHE STRING "Build type" FORCE)
+endif()
+
 # glm is header-only and needed by every target. Try the cmake config first;
 # fall back to looking for the header on the include path so this builds on
 # environments (Nix, etc.) where glm doesn't ship a cmake config.
