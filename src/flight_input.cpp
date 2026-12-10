@@ -1,11 +1,12 @@
-// GLFW key/mouse decoding for FlightController. Kept out of flight_controller.cpp so the
-// physics compiles and tests without a window.
+// GLFW key/mouse decoding for FlightController and AeroFlight. Kept out of the controllers' .cpp
+// files so the physics compiles and tests without a window.
 #include "core/input.h"
+#include "game/aero_flight.h"
 #include "game/flight_controller.h"
 
 #include <GLFW/glfw3.h>
 
-static FlightInput readFlightInput(const Input& input) {
+FlightInput readFlightInput(const Input& input) {
 	FlightInput in;
 	if (input.isKeyPressed(GLFW_KEY_W)) in.throttleAxis += 1.0f;
 	if (input.isKeyPressed(GLFW_KEY_S)) in.throttleAxis -= 1.0f;
@@ -16,11 +17,18 @@ static FlightInput readFlightInput(const Input& input) {
 	if (input.isKeyPressed(GLFW_KEY_DOWN)) in.pitchAxis += 1.0f;
 	if (input.isKeyPressed(GLFW_KEY_LEFT))  in.rollAxis -= 1.0f;
 	if (input.isKeyPressed(GLFW_KEY_RIGHT)) in.rollAxis += 1.0f;
+	if (input.isKeyPressed(GLFW_KEY_Q)) in.yawAxis -= 1.0f;
+	if (input.isKeyPressed(GLFW_KEY_E)) in.yawAxis += 1.0f;
+	if (input.isKeyPressed(GLFW_KEY_B)) in.brake = 1.0f;
 	in.mouseDX = input.mouseDeltaX();
 	in.mouseDY = input.mouseDeltaY();
 	return in;
 }
 
 void FlightController::update(float dt, const Input& input) {
+	step(dt, readFlightInput(input));
+}
+
+void AeroFlight::update(float dt, const Input& input) {
 	step(dt, readFlightInput(input));
 }

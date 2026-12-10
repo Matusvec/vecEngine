@@ -10,9 +10,15 @@ struct FlightInput {
 	float throttleAxis = 0.0f;  // -1 (S) .. +1 (W); +2 with shift burn
 	float pitchAxis = 0.0f;     // +1 = pull (nose up), -1 = push (nose down)
 	float rollAxis = 0.0f;      // -1 left .. +1 right
+	float yawAxis = 0.0f;       // -1 (Q) .. +1 (E), nose right; rudder (AeroFlight only)
+	float brake = 0.0f;         // 0..1 (B); wheel brakes (AeroFlight only)
 	float mouseDX = 0.0f, mouseDY = 0.0f;
 	int throttlePreset = -1;    // 0..8 from the number row, -1 = none
 };
+
+// Decodes the keyboard/mouse into a FlightInput. Defined in flight_input.cpp (the only GLFW user),
+// shared by FlightController and AeroFlight.
+FlightInput readFlightInput(const Input& input);
 
 // Arcade-style flight model:
 //   throttle (W/S) → target speed

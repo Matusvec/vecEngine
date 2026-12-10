@@ -11,14 +11,22 @@
 #include "blackbox/holds.h"
 #include "renderer/obj_loader.h"
 #include "game/flight_controller.h"
+#include "game/aero_flight.h"
+#include "physics/aero.h"
 
 #include <glm/glm.hpp>
 #include <glm/gtc/matrix_transform.hpp>
+#include <glm/gtc/quaternion.hpp>
 
 #include <algorithm>
 #include <cmath>
+#include <cstdarg>
 #include <cstdio>
 #include <fstream>
+#include <limits>
+#include <string>
+#include <utility>
+#include <vector>
 
 namespace {
 
@@ -221,6 +229,780 @@ void test_ground_model() {
 	}
 }
 
+// =============================================================================
+// Aerodynamics: include/physics/aero.h (the rigid-body model) and the AeroFlight
+// adapter (include/game/aero_flight.h).
+//
+// The numbers come from the CONTRACT TARGETS block at the bottom of aero.h. A check
+// never loosens a target to get a pass, and each one prints what it measured, so a
+// failure can go straight to its owner. dt = 1/60 unless the test is about dt.
+// Every loop is bounded, so a stubbed or diverging model fails instead of hanging.
+// Scenarios that start from a trim also require trim.ok, so a model that does
+// nothing can't pass them by standing still.
+// =============================================================================
+namespace {
+
+const float kDt = 1.0f / 60.0f;
+const float kSurface = 31.2f;  // ground height for the ground tests; not 0, so nothing can assume y = 0
+const float kGrav = 9.81f;
+const float kInf = std::numeric_limits<float>::infinity();
+const glm::vec3 kNose{1.0f, 0.0f, 0.0f}, kUp{0.0f, 1.0f, 0.0f}, kRight{0.0f, 0.0f, 1.0f};  // body axes
+
+std::string strf(const char* fmt, ...) {
+	char buf[512];
+	va_list ap;
+	va_start(ap, fmt);
+	std::vsnprintf(buf, sizeof buf, fmt, ap);
+	va_end(ap);
+	return buf;
+}
+
+void check(bool cond, const std::string& name) { check(cond, name.c_str()); }
+
+// Running max/min that latch NaN, so a model that blows up can't slip past a comparison.
+void trackMax(float& m, float v) { if (!std::isnan(m) && (std::isnan(v) || v > m)) m = v; }
+void trackMin(float& m, float v) { if (!std::isnan(m) && (std::isnan(v) || v < m)) m = v; }
+
+bool allFinite(const glm::vec3& v) { return std::isfinite(v.x) && std::isfinite(v.y) && std::isfinite(v.z); }
+bool allFinite(const glm::quat& q) {
+	return std::isfinite(q.w) && std::isfinite(q.x) && std::isfinite(q.y) && std::isfinite(q.z);
+}
+bool allFinite(const aero::BodyState& s) {
+	return allFinite(s.position) && allFinite(s.velocity) && allFinite(s.angularVelocity) && allFinite(s.orientation);
+}
+bool allFinite(const aero::ForceReport& r) {
+	return allFinite(r.force) && allFinite(r.torque) && std::isfinite(r.airspeed)
+	    && std::isfinite(r.alphaDeg) && std::isfinite(r.betaDeg) && std::isfinite(r.rho);
+}
+bool allFinite(const aero::Coefficients& c) {
+	return std::isfinite(c.CL) && std::isfinite(c.CD) && std::isfinite(c.Cm)
+	    && std::isfinite(c.lift) && std::isfinite(c.drag) && std::isfinite(c.pitchMoment);
+}
+
+float horizSpeed(const glm::vec3& v) { return std::sqrt(v.x * v.x + v.z * v.z); }
+float horizDist(const glm::vec3& a, const glm::vec3& b) { return horizSpeed(a - b); }
+
+// Bank angle in degrees, + = right wing down (the engine's roll).
+float bankDeg(const aero::BodyState& s) {
+	const glm::vec3 up = s.orientation * kUp, right = s.orientation * kRight;
+	return glm::degrees(std::atan2(-right.y, up.y));
+}
+
+// The reference wing: the largest surface flagged mainWing.
+const aero::Surface* mainWing(const aero::AircraftDef& def) {
+	const aero::Surface* best = nullptr;
+	for (const aero::Surface& s : def.surfaces)
+		if (s.mainWing && (!best || s.area > best->area)) best = &s;
+	return best;
+}
+
+aero::Environment groundAt(float y) {
+	aero::Environment e;
+	e.groundHeight = y;
+	return e;
+}
+
+aero::Controls controlsFor(const aero::Trim& t) {
+	aero::Controls c;
+	c.throttle = t.throttle;
+	c.elevator = t.elevator;
+	return c;
+}
+
+// Lowered onto its wheels: level, nose +X, at rest, the lowest gear leg touching kSurface but uncompressed.
+aero::BodyState onWheels(const aero::AircraftDef& def) {
+	float lowest = 0.0f;
+	for (const aero::GearLeg& g : def.gear) lowest = std::min(lowest, g.position.y);
+	aero::BodyState s;
+	s.position = {0.0f, kSurface - lowest, 0.0f};
+	return s;
+}
+
+// The static-rest scenario: onWheels, then 3 s at idle with the brakes on.
+aero::BodyState parked(const aero::AircraftDef& def, aero::ForceReport* report = nullptr) {
+	aero::BodyState s = onWheels(def);
+	aero::Controls c;
+	c.brake = 1.0f;
+	aero::ForceReport r;
+	for (int i = 0; i < 3 * 60; ++i) r = aero::step(def, s, c, groundAt(kSurface), kDt);
+	if (report) *report = r;
+	return s;
+}
+
+}  // namespace
+
+// ---------------------------------------------------------------------------
+// [aero atmosphere] ISA troposphere.
+// ---------------------------------------------------------------------------
+void test_aero_atmosphere() {
+	std::printf("[aero atmosphere]\n");
+	const float r0 = aero::airDensity(0.0f), r11 = aero::airDensity(11000.0f);
+	check(nearly(r0, 1.225f, 0.001f), strf("rho(0) = 1.225 +-0.001 (got %.4f)", r0));
+	check(nearly(r11, 0.364f, 0.005f), strf("rho(11000) = 0.364 +-0.005 (got %.4f)", r11));
+	bool falls = true;
+	int badAt = 0;
+	float prev = r0;
+	for (int h = 250; h <= 11000; h += 250) {
+		const float r = aero::airDensity((float)h);
+		if (!(r < prev)) { falls = false; badAt = h; break; }
+		prev = r;
+	}
+	check(falls, strf("rho strictly decreases from 0 to 11000 m in 250 m steps%s",
+	                  falls ? "" : strf(" (not at %d m)", badAt).c_str()));
+}
+
+// ---------------------------------------------------------------------------
+// [aero airfoil] Linear lift to the stall, Cl peaks there and drops after;
+// Cd >= cd0 everywhere, Cd = cd0 + K Cl^2 below the stall.
+// ---------------------------------------------------------------------------
+void checkAirfoil(const aero::Airfoil& f, const char* tag) {
+	const float stall = f.alphaStallDeg;
+
+	// From -5 deg up to the stall in 0.5 deg steps: the linear region.
+	float clErr = 0.0f, cdErr = 0.0f;
+	std::vector<std::pair<float, float>> pts;  // (|Cl|, Cd)
+	for (int k = 0; k <= 200; ++k) {
+		const float aDeg = -5.0f + 0.5f * k;
+		if (aDeg > stall + 1e-4f) break;
+		const float a = glm::radians(aDeg);
+		const float cl = f.cl(a), cd = f.cd(a);
+		const float wantCl = f.cl0 + f.clAlpha * a;
+		const float wantCd = f.cd0 + f.inducedK * wantCl * wantCl;
+		trackMax(clErr, std::fabs(cl - wantCl));
+		trackMax(cdErr, std::fabs(cd - wantCd) / wantCd);
+		pts.push_back({std::fabs(cl), cd});
+	}
+	check(clErr <= 0.005f, strf("%s: Cl = cl0 + clAlpha*alpha from -5 deg to the stall (max |error| %.4f)", tag, clErr));
+
+	float peak = -kInf, peakAt = NAN;
+	for (int k = 0; k <= 400; ++k) {
+		const float aDeg = 0.1f * k;
+		const float cl = f.cl(glm::radians(aDeg));
+		if (std::isnan(cl)) { peakAt = NAN; break; }
+		if (cl > peak) { peak = cl; peakAt = aDeg; }
+	}
+	check(std::fabs(peakAt - stall) <= 0.5f,
+	      strf("%s: Cl peaks at alphaStallDeg %.1f, searching 0..40 deg (peak %.3f at %.1f deg)", tag, stall, peak, peakAt));
+
+	const float clStall = f.cl(glm::radians(stall));
+	const float cl3 = f.cl(glm::radians(stall + 3.0f)), cl10 = f.cl(glm::radians(stall + 10.0f));
+	check(cl3 < clStall && cl10 < clStall,
+	      strf("%s: Cl drops past the stall (%.3f at stall, %.3f at +3 deg, %.3f at +10 deg)", tag, clStall, cl3, cl10));
+
+	float minCd = kInf;
+	for (int aDeg = -90; aDeg <= 90; ++aDeg) trackMin(minCd, f.cd(glm::radians((float)aDeg)));
+	check(minCd >= f.cd0 - 1e-6f, strf("%s: Cd >= cd0 from -90 to 90 deg (min %.4f, cd0 %.4f)", tag, minCd, f.cd0));
+	check(cdErr <= 0.01f, strf("%s: Cd = cd0 + inducedK*Cl^2 below the stall (max error %.2f%%)", tag, 100.0f * cdErr));
+
+	int pairs = 0, outOfOrder = 0;
+	for (const auto& a : pts)
+		for (const auto& b : pts)
+			if (a.first > b.first + 0.02f) {
+				++pairs;
+				if (!(a.second > b.second)) ++outOfOrder;
+			}
+	check(pairs > 0 && outOfOrder == 0,
+	      strf("%s: Cd grows with |Cl| below the stall (%d of %d pairs out of order)", tag, outOfOrder, pairs));
+}
+
+void test_aero_airfoil() {
+	std::printf("[aero airfoil]\n");
+	checkAirfoil(aero::Airfoil{}, "default foil");
+	aero::Airfoil cambered;
+	cambered.cl0 = 0.3f;
+	cambered.clAlpha = 4.6f;
+	cambered.alphaStallDeg = 13.0f;
+	cambered.cd0 = 0.03f;
+	cambered.inducedK = 0.07f;
+	checkAirfoil(cambered, "cambered foil");
+}
+
+// ---------------------------------------------------------------------------
+// [aero tunnel] The trainer held in the free stream. Includes the contract's
+// static-stability and max-L/D targets.
+// ---------------------------------------------------------------------------
+void test_aero_tunnel() {
+	std::printf("[aero tunnel]\n");
+	const aero::AircraftDef def = aero::AircraftDef::trainer();
+	const float S = aero::referenceArea(def);
+
+	// Lift scales with rho at the same airspeed, and with V^2 at the same rho.
+	const aero::Coefficients base = aero::tunnel(def, 5.0f, 0.0f, 60.0f, 1.225f);
+	const aero::Coefficients thin = aero::tunnel(def, 5.0f, 0.0f, 60.0f, 0.6125f);
+	const aero::Coefficients slow = aero::tunnel(def, 5.0f, 0.0f, 30.0f, 1.225f);
+	const float rRho = base.lift / thin.lift, rV = base.lift / slow.lift;
+	check(std::fabs(rRho - 2.0f) <= 0.02f,
+	      strf("lift is proportional to rho: 1.225 vs 0.6125 at 60 m/s, alpha 5 (ratio %.4f, want 2 +-1%%)", rRho));
+	check(std::fabs(rV - 4.0f) <= 0.04f,
+	      strf("lift is proportional to V^2: 60 vs 30 m/s at rho 1.225, alpha 5 (ratio %.4f, want 4 +-1%%)", rV));
+	const float qS = 0.5f * 1.225f * 60.0f * 60.0f * S;
+	check(S > 0.0f && base.lift > 0.0f && std::fabs(base.CL * qS - base.lift) <= 0.01f * base.lift
+	          && std::fabs(base.CD * qS - base.drag) <= 0.01f * base.drag,
+	      strf("CL, CD = lift, drag over q * referenceArea (S %.2f m^2; CL %.4f vs %.4f; CD %.4f vs %.4f)",
+	           S, base.CL, base.lift / qS, base.CD, base.drag / qS));
+
+	// CL peaks where the main wing stalls: aircraft alpha = the foil's stall angle minus the wing's incidence.
+	const aero::Surface* wing = mainWing(def);
+	float clMax = -kInf, clMaxAt = NAN;
+	for (int k = 0; k <= 160; ++k) {
+		const float a = -10.0f + 0.25f * k;
+		const float cl = aero::tunnel(def, a, 0.0f, 60.0f, 1.225f).CL;
+		if (std::isnan(cl)) { clMaxAt = NAN; break; }
+		if (cl > clMax) { clMax = cl; clMaxAt = a; }
+	}
+	const float wingStall = wing ? wing->foil.alphaStallDeg - wing->incidenceDeg : NAN;
+	check(wing != nullptr && std::fabs(clMaxAt - wingStall) <= 1.0f,
+	      strf("CL peaks at the main wing's stall, alphaStall - incidence, +-1 deg (CLmax %.3f at %.2f deg; wing stalls at %.2f)",
+	           clMax, clMaxAt, wingStall));
+
+	// Static stability (contract): Cm falls as alpha rises, over -4..10 deg.
+	bool cmFalls = true;
+	int cmBadAt = 0;
+	float prevCm = aero::tunnel(def, -4.0f, 0.0f, 60.0f, 1.225f).Cm;
+	const float cmStart = prevCm;
+	for (int a = -3; a <= 10; ++a) {
+		const float cm = aero::tunnel(def, (float)a, 0.0f, 60.0f, 1.225f).Cm;
+		if (!(cm < prevCm)) { cmFalls = false; cmBadAt = a; break; }
+		prevCm = cm;
+	}
+	const float cmSlope = (aero::tunnel(def, 10.0f, 0.0f, 60.0f, 1.225f).Cm - cmStart) / 14.0f;
+	check(cmFalls, strf("static stability: Cm falls with alpha over -4..10 deg (mean dCm/dalpha %.5f /deg%s)",
+	                    cmSlope, cmFalls ? "" : strf("; rises at %d deg", cmBadAt).c_str()));
+
+	// Max L/D (contract): 8..16, searching alpha -4..20 deg.
+	float bestLD = -kInf, bestLDAt = NAN;
+	for (int k = 0; k <= 96; ++k) {
+		const float a = -4.0f + 0.25f * k;
+		const aero::Coefficients co = aero::tunnel(def, a, 0.0f, 60.0f, 1.225f);
+		if (!(co.drag > 0.0f) || std::isnan(co.lift)) { bestLD = NAN; break; }
+		if (co.lift / co.drag > bestLD) { bestLD = co.lift / co.drag; bestLDAt = a; }
+	}
+	check(bestLD >= 8.0f && bestLD <= 16.0f, strf("max L/D 8..16 (got %.2f at alpha %.2f)", bestLD, bestLDAt));
+}
+
+// ---------------------------------------------------------------------------
+// [aero trainer targets] One check per CONTRACT TARGETS line (static stability and
+// max L/D are in [aero tunnel]), plus the handling targets.
+// ---------------------------------------------------------------------------
+void test_aero_trainer_targets() {
+	std::printf("[aero trainer targets]\n");
+	const aero::AircraftDef def = aero::AircraftDef::trainer();
+	const aero::Environment ground = groundAt(kSurface);
+	const aero::Environment air;  // ground far below
+	const float weight = def.mass * kGrav;
+
+	// Static rest: lowered onto its wheels, the CG is 1.2 +-0.1 m above the ground at 3 s, then |vy| < 0.01.
+	{
+		aero::ForceReport r;
+		aero::BodyState s = parked(def, &r);
+		const float h = s.position.y - kSurface;
+		aero::Controls c;
+		c.brake = 1.0f;
+		float maxVy = 0.0f;
+		for (int i = 0; i < 2 * 60; ++i) {
+			aero::step(def, s, c, ground, kDt);
+			trackMax(maxVy, std::fabs(s.velocity.y));
+		}
+		check(!def.gear.empty() && r.onGround && std::fabs(h - 1.2f) <= 0.1f && maxVy < 0.01f,
+		      strf("static rest: CG 1.2 +-0.1 m above the ground at 3 s, then |vy| < 0.01 "
+		           "(%zu gear legs, onGround %d, CG %.3f m, max |vy| %.4f over 3..5 s)",
+		           def.gear.size(), (int)r.onGround, h, maxVy));
+	}
+
+	// Clean 1 g stall at sea level: the lowest speed trimLevel can hold (it refuses past the wing's stall).
+	// The tunnel's CLmax at elevator 0 is printed alongside as a cross-check.
+	{
+		float vs = NAN;
+		for (int k = 0; k <= 400; ++k) {
+			const float v = 20.0f + 0.25f * k;
+			if (aero::trimLevel(def, v, 0.0f).ok) { vs = v; break; }
+		}
+		const float rho0 = aero::airDensity(0.0f);
+		float clMax = -kInf;
+		for (int k = 0; k <= 160; ++k) trackMax(clMax, aero::tunnel(def, -10.0f + 0.25f * k, 0.0f, 40.0f, rho0).CL);
+		const float vsTunnel = std::sqrt(2.0f * weight / (rho0 * aero::referenceArea(def) * clMax));
+		check(vs >= 38.0f && vs <= 45.0f,
+		      strf("clean 1 g stall at sea level 38..45 m/s (lowest trimmable %.2f m/s; tunnel CLmax %.3f gives %.1f m/s)",
+		           vs, clMax, vsTunnel));
+	}
+
+	// Takeoff: full throttle from rest, elevator +1 once airspeed > 40 m/s; airborne inside 30 s and 1000 m.
+	// Airborne = the CG has climbed 5 m above its rest height; liftoff = the last wheel contact before that.
+	{
+		aero::BodyState s = parked(def);
+		const float restY = s.position.y;
+		const glm::vec3 start = s.position;
+		aero::Controls c;
+		c.throttle = 1.0f;
+		bool rolled = false, airborne = false;
+		float liftoffT = NAN, liftoffDist = NAN;
+		for (int i = 1; i <= 60 * 60 && !airborne; ++i) {
+			const aero::ForceReport r = aero::step(def, s, c, ground, kDt);
+			if (r.airspeed > 40.0f) c.elevator = 1.0f;
+			if (r.onGround) {
+				rolled = true;
+				liftoffT = i * kDt;
+				liftoffDist = horizDist(s.position, start);
+			}
+			airborne = s.position.y > restY + 5.0f;
+			if (!allFinite(s)) break;
+		}
+		check(rolled && airborne && liftoffT < 30.0f && liftoffDist < 1000.0f,
+		      strf("takeoff: full throttle, elevator +1 past 40 m/s, airborne inside 30 s and 1000 m "
+		           "(last wheel contact %.1f s, %.0f m; climbed 5 m: %s)",
+		           liftoffT, liftoffDist, airborne ? "yes" : "no"));
+	}
+
+	// Max level speed, full throttle, sea level: the highest speed trimLevel can hold (it refuses past full throttle).
+	{
+		float vmax = NAN, thr = NAN;
+		for (int v = 300; v >= 20; --v) {
+			const aero::Trim t = aero::trimLevel(def, (float)v, 0.0f);
+			if (t.ok) { vmax = (float)v; thr = t.throttle; break; }
+		}
+		check(vmax >= 120.0f && vmax <= 160.0f,
+		      strf("max level speed, full throttle, sea level 120..160 m/s (highest trimmable %.0f m/s at throttle %.3f)",
+		           vmax, thr));
+	}
+
+	// Full aileron at 80 m/s: roll rate 50..120 deg/s, as the mean body roll rate over 0.5..1 s.
+	{
+		const aero::Trim t = aero::trimLevel(def, 80.0f, 500.0f);
+		aero::BodyState s = aero::trimmedState(def, t, 80.0f, {0.0f, 500.0f, 0.0f}, 0.0f);
+		aero::Controls c = controlsFor(t);
+		c.aileron = 1.0f;
+		float sum = 0.0f, wingtipY = NAN;
+		int n = 0;
+		for (int i = 1; i <= 60; ++i) {
+			aero::step(def, s, c, air, kDt);
+			if (i == 30) wingtipY = (s.orientation * kRight).y;
+			if (i > 30) { sum += glm::degrees(s.angularVelocity.x); ++n; }
+		}
+		const float p = sum / n;
+		check(t.ok && p >= 50.0f && p <= 120.0f,
+		      strf("full aileron at 80 m/s: roll rate 50..120 deg/s (mean %.1f deg/s over 0.5..1 s)", p));
+		check(t.ok && wingtipY < 0.0f,
+		      strf("aileron +1 rolls right: right wingtip below the CG after 0.5 s (wingtip y %+.3f)", wingtipY));
+	}
+
+	// Idle + brake 1 on the ground from 30 m/s: stopped (< 0.1 m/s) inside 15 s.
+	{
+		aero::BodyState s = parked(def);
+		glm::vec3 dir = s.orientation * kNose;
+		dir.y = 0.0f;
+		dir = glm::length(dir) > 1e-6f ? glm::normalize(dir) : kNose;
+		s.velocity = dir * 30.0f;
+		const glm::vec3 start = s.position;
+		aero::Controls c;
+		c.brake = 1.0f;
+		for (int i = 0; i < 15 * 60; ++i) aero::step(def, s, c, ground, kDt);
+		const float v = horizSpeed(s.velocity);
+		check(v < 0.1f, strf("idle + brake 1 on the ground from 30 m/s stops inside 15 s (%.3f m/s at 15 s, rolled %.0f m)",
+		                     v, horizDist(s.position, start)));
+	}
+
+	// Trim at 80 m/s, 500 m: ok, and holding the trimmed controls for 60 s keeps altitude within 30 m.
+	// Also checks that trimmedState is the state trimLevel describes, at the engine's default heading.
+	{
+		const aero::Trim t = aero::trimLevel(def, 80.0f, 500.0f);
+		const float yaw = -90.0f;
+		aero::BodyState s = aero::trimmedState(def, t, 80.0f, {0.0f, 500.0f, 0.0f}, yaw);
+		const aero::Controls c = controlsFor(t);
+		const glm::vec3 fwd{std::cos(glm::radians(yaw)), 0.0f, std::sin(glm::radians(yaw))};
+		const glm::vec3 nose = s.orientation * kNose;
+		const float noseUpDeg = glm::degrees(std::asin(glm::clamp(nose.y, -1.0f, 1.0f)));
+		const float velErr = glm::length(s.velocity - fwd * 80.0f);
+		const float wingtipY = (s.orientation * kRight).y;
+		const float noseOnHeading = glm::dot(glm::normalize(glm::vec3(nose.x, 0.0f, nose.z)), fwd);
+		check(t.ok && velErr < 0.01f && std::fabs(noseUpDeg - t.alphaDeg) < 0.1f && std::fabs(wingtipY) < 1e-3f
+		          && noseOnHeading > 0.9999f,
+		      strf("trimmedState at yaw -90: 80 m/s along -Z, nose up by the trim alpha, wings level "
+		           "(|dv| %.4f, nose up %.2f vs alpha %.2f, wingtip y %+.4f)", velErr, noseUpDeg, t.alphaDeg, wingtipY));
+
+		const aero::ForceReport r = aero::computeForces(def, s, c, air);
+		const float fRel = glm::length(r.force) / weight;
+		const float pitchAcc = r.torque.z / def.inertia.z;
+		check(t.ok && fRel < 0.01f && std::fabs(pitchAcc) < 0.01f && std::fabs(r.alphaDeg - t.alphaDeg) < 0.1f,
+		      strf("trimmed state is in equilibrium: |F| < 1%% of weight, |pitch accel| < 0.01 rad/s^2, report alpha = trim "
+		           "alpha (|F|/W %.4f, %.4f rad/s^2, alpha %.2f vs %.2f)", fRel, pitchAcc, r.alphaDeg, t.alphaDeg));
+
+		float maxDev = 0.0f;
+		for (int i = 0; i < 60 * 60; ++i) {
+			aero::step(def, s, c, air, kDt);
+			trackMax(maxDev, std::fabs(s.position.y - 500.0f));
+		}
+		check(t.ok && maxDev <= 30.0f,
+		      strf("trim at 80 m/s, 500 m: ok, and the trimmed controls hold altitude within 30 m for 60 s "
+		           "(ok %d, alpha %.2f, elevator %+.3f, throttle %.3f, max deviation %.1f m)",
+		           (int)t.ok, t.alphaDeg, t.elevator, t.throttle, maxDev));
+	}
+
+	// Handling, hands-off rigging: elevator 0 at the throttle trimLevel gives for 80 m/s (500 m). After 120 s
+	// the airspeed has settled in 70..85 m/s: every sample over 100..120 s is inside the band.
+	{
+		const aero::Trim t = aero::trimLevel(def, 80.0f, 500.0f);
+		aero::BodyState s = aero::trimmedState(def, t, 80.0f, {0.0f, 500.0f, 0.0f}, 0.0f);
+		aero::Controls c;
+		c.throttle = t.throttle;
+		float lo = kInf, hi = -kInf;
+		for (int i = 1; i <= 120 * 60; ++i) {
+			const aero::ForceReport r = aero::step(def, s, c, air, kDt);
+			if (i > 100 * 60) { trackMin(lo, r.airspeed); trackMax(hi, r.airspeed); }
+		}
+		check(t.ok && lo >= 70.0f && hi <= 85.0f,
+		      strf("hands-off rigging: elevator 0 at the 80 m/s trim throttle settles in 70..85 m/s "
+		           "(%.1f..%.1f m/s over 100..120 s)", lo, hi));
+	}
+
+	// Handling, spiral stability: from a 15 deg right bank, trimmed at 80 m/s (500 m), hands-off (elevator 0,
+	// aileron 0) at the trim throttle: |bank| < 10 deg at 30 s and never above the starting 15 deg.
+	{
+		const aero::Trim t = aero::trimLevel(def, 80.0f, 500.0f);
+		aero::BodyState s = aero::trimmedState(def, t, 80.0f, {0.0f, 500.0f, 0.0f}, 0.0f);
+		s.orientation = s.orientation * glm::angleAxis(glm::radians(15.0f), kNose);
+		aero::Controls c;
+		c.throttle = t.throttle;
+		const float bank0 = bankDeg(s);
+		float maxBank = std::fabs(bank0);
+		for (int i = 0; i < 30 * 60; ++i) {
+			aero::step(def, s, c, air, kDt);
+			trackMax(maxBank, std::fabs(bankDeg(s)));
+		}
+		const float bank30 = bankDeg(s);
+		check(t.ok && std::fabs(bank30) < 10.0f && maxBank <= 15.01f,
+		      strf("spiral stability: from 15 deg bank at 80 m/s hands-off, |bank| < 10 deg at 30 s, never above 15 "
+		           "(start %.2f, at 30 s %.2f, max %.2f)", bank0, bank30, maxBank));
+	}
+
+	// Handling, full elevator: +1 held from trim at 80 m/s, sea level. Load factor = |force - gravity| / (m g)
+	// from the report, peak over 5 s: at or under 4.5 g (leader's ruling; below Va ~86 m/s full aft stick reaches
+	// CLmax, (80/41)^2 ~ 3.8 g), and over 1.5 g so the pull actually registered.
+	{
+		const aero::Trim t = aero::trimLevel(def, 80.0f, 0.0f);
+		aero::BodyState s = aero::trimmedState(def, t, 80.0f, {0.0f, 0.0f, 0.0f}, 0.0f);
+		aero::Controls c = controlsFor(t);
+		c.elevator = 1.0f;
+		float peak = 0.0f;
+		for (int i = 0; i < 5 * 60; ++i) {
+			const aero::ForceReport r = aero::step(def, s, c, air, kDt);
+			trackMax(peak, glm::length(r.force - r.gravity) / weight);
+		}
+		check(t.ok && peak > 1.5f && peak <= 4.5f,
+		      strf("full elevator from trim at 80 m/s, sea level: peak load factor 1.5 < n <= 4.5 g (peak %.2f g)", peak));
+	}
+}
+
+// ---------------------------------------------------------------------------
+// [aero glide] Idle glide from 1000 m at the elevator that trims 70 m/s. 40 s to
+// settle, then up to 80 s measured. Glide ratio = ground track / energy height
+// lost (h + V^2/2g), so the phugoid's trades of speed for height cancel out.
+// Compared with the tunnel's L/D at the mean alpha actually flown (report alpha).
+// ---------------------------------------------------------------------------
+void test_aero_glide() {
+	std::printf("[aero glide]\n");
+	const aero::AircraftDef def = aero::AircraftDef::trainer();
+	const aero::Trim t = aero::trimLevel(def, 70.0f, 1000.0f);
+	aero::BodyState s = aero::trimmedState(def, t, 70.0f, {0.0f, 1000.0f, 0.0f}, 0.0f);
+	aero::Controls c;
+	c.elevator = t.elevator;
+	const aero::Environment env = groundAt(0.0f);
+	for (int i = 0; i < 40 * 60; ++i) aero::step(def, s, c, env, kDt);
+
+	auto energyHeight = [](const aero::BodyState& b) {
+		return b.position.y + glm::dot(b.velocity, b.velocity) / (2.0f * kGrav);
+	};
+	const float e0 = energyHeight(s);
+	double track = 0.0, alphaSum = 0.0, vSum = 0.0, rhoSum = 0.0;
+	int n = 0;
+	for (int i = 0; i < 80 * 60 && s.position.y > 150.0f; ++i) {
+		const aero::ForceReport r = aero::step(def, s, c, env, kDt);
+		track += horizSpeed(s.velocity) * kDt;
+		alphaSum += r.alphaDeg;
+		vSum += r.airspeed;
+		rhoSum += r.rho;
+		++n;
+	}
+	const float lost = e0 - energyHeight(s);
+	const float glide = (float)track / lost;
+	const float alpha = n ? (float)(alphaSum / n) : NAN;
+	const float v = n ? (float)(vSum / n) : NAN;
+	const float rho = n ? (float)(rhoSum / n) : NAN;
+	const aero::Coefficients co = aero::tunnel(def, alpha, 0.0f, v, rho, c);
+	const float ld = co.lift / co.drag;
+	check(t.ok && std::fabs(glide - ld) <= 0.10f * ld,
+	      strf("idle glide from 1000 m: track / energy height lost within 10%% of tunnel L/D at the alpha flown "
+	           "(glide %.2f, L/D %.2f at alpha %.2f and %.1f m/s; %.0f m lost over %.0f s)",
+	           glide, ld, alpha, v, lost, n * kDt));
+}
+
+// ---------------------------------------------------------------------------
+// [aero robustness] Step size independence, hard landings, zero airspeed.
+// ---------------------------------------------------------------------------
+namespace {
+
+// The same 10 s of flying from trim at 80 m/s, 500 m, in steps of 1/stepsPerSecond: aileron 0.5 at 2 s, centred
+// at 4 s, elevator 0.3 over trim at 5 s, back at 7 s. The control changes land on whole steps at every rate.
+struct Flown {
+	aero::BodyState state;
+	glm::vec3 start{0.0f};
+	bool finite = true;
+};
+
+Flown flySequence(const aero::AircraftDef& def, int stepsPerSecond) {
+	const aero::Trim t = aero::trimLevel(def, 80.0f, 500.0f);
+	Flown f;
+	f.state = aero::trimmedState(def, t, 80.0f, {0.0f, 500.0f, 0.0f}, 0.0f);
+	f.start = f.state.position;
+	aero::Controls c = controlsFor(t);
+	const float dt = 1.0f / stepsPerSecond;
+	for (int i = 0; i < 10 * stepsPerSecond; ++i) {
+		if (i == 2 * stepsPerSecond) c.aileron = 0.5f;
+		if (i == 4 * stepsPerSecond) c.aileron = 0.0f;
+		if (i == 5 * stepsPerSecond) c.elevator = std::min(1.0f, t.elevator + 0.3f);
+		if (i == 7 * stepsPerSecond) c.elevator = t.elevator;
+		const aero::ForceReport r = aero::step(def, f.state, c, aero::Environment{}, dt);
+		f.finite = f.finite && allFinite(f.state) && allFinite(r);
+	}
+	return f;
+}
+
+float angleBetweenDeg(const glm::quat& a, const glm::quat& b) {
+	return glm::degrees(2.0f * std::acos(std::min(1.0f, std::fabs(glm::dot(a, b)))));
+}
+
+}  // namespace
+
+void test_aero_robustness() {
+	std::printf("[aero robustness]\n");
+	const aero::AircraftDef def = aero::AircraftDef::trainer();
+
+	// dt 1/20, and 0.25 s (the hitch cap), against 1/60 over the same 10 s.
+	// Close = position within 1% of the distance flown, attitude within 2 deg.
+	{
+		const Flown ref = flySequence(def, 60);
+		const float dist = glm::length(ref.state.position - ref.start);
+		for (int rate : {20, 4}) {
+			const Flown f = flySequence(def, rate);
+			const float dPos = glm::length(f.state.position - ref.state.position);
+			const float dAtt = angleBetweenDeg(f.state.orientation, ref.state.orientation);
+			check(ref.finite && f.finite && dist > 100.0f && dPos <= 0.01f * dist && dAtt <= 2.0f,
+			      strf("dt 1/%d vs 1/60 over 10 s of manoeuvring: no NaN, position within 1%% of the distance flown, "
+			           "attitude within 2 deg (flew %.0f m; off by %.2f m, %.2f deg)", rate, dist, dPos, dAtt));
+		}
+	}
+
+	// A 20 m/s sink onto the ground from 2 m up: gear contact, and the CG never goes below the surface.
+	// At 1/60 and at the 0.25 s cap, where a naive integrator moves 5 m in one step and tunnels through.
+	for (int rate : {60, 4}) {
+		aero::BodyState s = onWheels(def);
+		s.position.y += 2.0f;
+		s.velocity = {0.0f, -20.0f, 0.0f};
+		aero::Controls c;
+		c.brake = 1.0f;
+		bool touched = false, finite = true;
+		float minCG = kInf;
+		for (int i = 0; i < 4 * rate; ++i) {
+			const aero::ForceReport r = aero::step(def, s, c, groundAt(kSurface), 1.0f / rate);
+			touched = touched || r.onGround;
+			finite = finite && allFinite(s);
+			trackMin(minCG, s.position.y - kSurface);
+		}
+		check(touched && finite && minCG > 0.0f,
+		      strf("20 m/s sink onto the ground at dt 1/%d: gear contact, no NaN, CG never below the surface "
+		           "(lowest CG %.2f m, final %.2f m)", rate, minCG, s.position.y - kSurface));
+	}
+
+	// Zero airspeed.
+	{
+		aero::BodyState still;
+		still.position = {0.0f, 500.0f, 0.0f};
+		aero::Controls idle, full;
+		full.throttle = 1.0f;
+		check(allFinite(aero::computeForces(def, still, idle, aero::Environment{}))
+		          && allFinite(aero::computeForces(def, still, full, aero::Environment{}))
+		          && allFinite(aero::computeForces(def, onWheels(def), idle, groundAt(kSurface))),
+		      "V = 0: computeForces is finite in the air (idle and full throttle) and on the wheels");
+		check(allFinite(aero::tunnel(def, 0.0f, 0.0f, 0.0f, 1.225f)) && allFinite(aero::tunnel(def, 30.0f, 20.0f, 0.0f, 1.225f)),
+		      "V = 0: tunnel coefficients are finite (no 0/0)");
+		aero::BodyState falling = still;
+		bool finite = true;
+		for (int i = 0; i < 5 * 60; ++i)
+			finite = finite && allFinite(aero::step(def, falling, full, aero::Environment{}, kDt)) && allFinite(falling);
+		check(finite, "V = 0: released from rest at 500 m at full throttle, 5 s of steps stay finite");
+		bool foils = true;
+		for (const aero::Surface& srf : def.surfaces)
+			for (int a = -180; a <= 180; a += 5)
+				foils = foils && std::isfinite(srf.foil.cl(glm::radians((float)a))) && std::isfinite(srf.foil.cd(glm::radians((float)a)));
+		check(foils, "every trainer airfoil is finite from -180 to 180 deg");
+	}
+}
+
+// ---------------------------------------------------------------------------
+// [AeroFlight adapter] Conventions against the renderer, BLACKBOX actuator lag,
+// throttle, reset/freeze, and the idle auto-brake.
+// ---------------------------------------------------------------------------
+namespace {
+
+// plane_model.cpp orientPlane() lines 104-106, copied: the matrix the renderer draws the plane with.
+// The mesh's own axes: nose -Z, up +Y, right wing +X.
+glm::mat3 orientPlaneCopy(float yawDeg, float pitchDeg, float rollDeg) {
+	glm::mat4 m(1.0f);
+	m = glm::rotate(m, glm::radians(-(yawDeg + 90.0f)), glm::vec3(0.0f, 1.0f, 0.0f));
+	m = glm::rotate(m, glm::radians(pitchDeg),          glm::vec3(1.0f, 0.0f, 0.0f));
+	m = glm::rotate(m, glm::radians(rollDeg),           glm::vec3(0.0f, 0.0f, -1.0f));
+	return glm::mat3(m);
+}
+
+// Largest gap between the renderer's nose/up/right and the quaternion's body axes.
+float axisError(const glm::mat3& m, const glm::quat& q) {
+	float e = 0.0f;
+	trackMax(e, glm::length(m * glm::vec3(0.0f, 0.0f, -1.0f) - q * kNose));
+	trackMax(e, glm::length(m * glm::vec3(0.0f, 1.0f, 0.0f) - q * kUp));
+	trackMax(e, glm::length(m * glm::vec3(1.0f, 0.0f, 0.0f) - q * kRight));
+	return e;
+}
+
+glm::vec3 engineForward(float yawDeg, float pitchDeg) {
+	const float y = glm::radians(yawDeg), p = glm::radians(pitchDeg);
+	return {std::cos(y) * std::cos(p), std::sin(p), std::sin(y) * std::cos(p)};
+}
+
+}  // namespace
+
+void test_aero_flight_adapter() {
+	std::printf("[AeroFlight adapter]\n");
+	Camera cam({0.0f, 500.0f, 0.0f}, {0.0f, 1.0f, 0.0f}, -90.0f, 0.0f);
+	// Level, banked, pitched, inverted-ish, and both nose-vertical gimbal cases.
+	const glm::vec3 attitudes[] = {
+		{-90, 0, 0}, {0, 0, 0}, {37, 0, 0}, {-90, 20, 0}, {-90, 0, 30}, {45, -15, 40}, {120, 30, -60},
+		{-170, 60, 80}, {10, -45, -120}, {-60, 80, 150}, {200, -70, 10}, {30, 90, 0}, {30, -90, 45},
+	};
+
+	// aero::orientationFromEuler draws the same plane as the renderer's matrix.
+	float helperErr = 0.0f, roundTripErr = 0.0f;
+	for (const glm::vec3& a : attitudes) {
+		const glm::quat q = aero::orientationFromEuler(a.x, a.y, a.z);
+		trackMax(helperErr, axisError(orientPlaneCopy(a.x, a.y, a.z), q));
+		const glm::vec3 e = aero::eulerFromOrientation(q, a.x);
+		trackMax(roundTripErr, axisError(orientPlaneCopy(e.x, e.y, e.z), q));
+	}
+	check(helperErr <= 1e-3f, strf("orientationFromEuler matches plane_model's orientPlane axes (max error %.2e)", helperErr));
+	check(roundTripErr <= 1e-3f,
+	      strf("eulerFromOrientation, fed back through orientPlane, reproduces the quaternion's axes, gimbal cases "
+	           "included (max error %.2e)", roundTripErr));
+	const glm::quat banked = aero::orientationFromEuler(-90.0f, 0.0f, 30.0f);
+	check((banked * kRight).y < 0.0f, "+roll puts the right wing (body +Z) down");
+
+	// The live path: body orientation -> step() -> yaw/pitch/roll fields -> renderer and forward().
+	{
+		AeroFlight f(cam, {0.0f, 500.0f, 0.0f});
+		float drawErr = 0.0f, fwdErr = 0.0f, noseErr = 0.0f;
+		for (const glm::vec3& a : attitudes) {
+			f.body.orientation = aero::orientationFromEuler(a.x, a.y, a.z);
+			f.body.velocity = glm::vec3(0.0f);
+			f.body.angularVelocity = glm::vec3(0.0f);
+			f.step(1e-4f, FlightInput{});
+			trackMax(drawErr, axisError(orientPlaneCopy(f.yaw, f.pitch, f.roll), f.body.orientation));
+			trackMax(fwdErr, glm::length(f.forward() - engineForward(f.yaw, f.pitch)));
+			trackMax(noseErr, glm::length(f.forward() - f.body.orientation * kNose));
+		}
+		check(drawErr <= 1e-3f, strf("after step(), yaw/pitch/roll draw the plane at the body's attitude (max error %.2e)", drawErr));
+		check(fwdErr <= 1e-3f && noseErr <= 1e-3f,
+		      strf("forward() is the quaternion's nose and FlightController's (cos y cos p, sin p, sin y cos p) "
+		           "(max error %.2e, %.2e)", noseErr, fwdErr));
+	}
+
+	// reset(p): at rest at p, heading -Z, wings level, throttle 0, actuator centred. freeze(): step() is a no-op.
+	{
+		AeroFlight f(cam, {0.0f, 500.0f, 0.0f});
+		f.throttle = 0.7f;
+		f.aileronMeasDeg = 5.0f;
+		f.body.velocity = {10.0f, 0.0f, 0.0f};
+		f.body.angularVelocity = {1.0f, 0.0f, 0.0f};
+		const glm::vec3 p{12.0f, 640.0f, -7.0f};
+		f.reset(p);
+		check(glm::length(f.body.position - p) < 1e-5f && glm::length(f.body.velocity) == 0.0f
+		          && glm::length(f.body.angularVelocity) == 0.0f && glm::length(f.forward() - glm::vec3(0, 0, -1)) < 1e-5f
+		          && std::fabs((f.body.orientation * kRight).y) < 1e-5f && nearly(f.yaw, -90.0f, 1e-3f)
+		          && f.throttle == 0.0f && f.aileronMeasDeg == 0.0f,
+		      "reset(p): at rest at p, heading -Z (yaw -90), wings level, throttle 0, aileron centred");
+
+		f.freeze();
+		const aero::BodyState before = f.body;
+		FlightInput in;
+		in.throttleAxis = 1.0f;
+		in.rollAxis = 1.0f;
+		in.pitchAxis = 1.0f;
+		for (int i = 0; i < 30; ++i) f.step(kDt, in);
+		check(f.body.position == before.position && f.body.velocity == before.velocity && f.throttle == 0.0f
+		          && f.aileronMeasDeg == 0.0f && f.elevatorInput == 0.0f,
+		      "frozen: step() changes nothing");
+	}
+
+	// Throttle and the BLACKBOX aileron lag match FlightController step for step, at mixed dt, for the healthy
+	// and the failing actuator tau. The lag also matches the closed form cmd * (1 - exp(-t / tau)).
+	{
+		float thrErr = 0.0f, lagErr = 0.0f, closedErr = 0.0f;
+		for (float tau : {0.05f, 0.6f}) {
+			Camera camA = cam, camB = cam;
+			AeroFlight af(camA, {0.0f, 500.0f, 0.0f});
+			FlightController fc(camB, {0.0f, 500.0f, 0.0f});
+			fc.throttle = 0.0f;
+			af.aileronTau = fc.aileronTau = tau;
+
+			// Closed form: from centred, full right held for 9 steps of 1/60.
+			for (int i = 0; i < 9; ++i) {
+				FlightInput in;
+				in.rollAxis = 1.0f;
+				af.step(kDt, in);
+				fc.step(kDt, in);
+			}
+			trackMax(closedErr, std::fabs(af.aileronMeasDeg - 20.0f * (1.0f - std::exp(-9.0f * kDt / tau))));
+
+			const float dts[] = {1.0f / 60.0f, 1.0f / 30.0f, 1.0f / 144.0f, 0.1f};
+			for (int i = 0; i < 400; ++i) {
+				FlightInput in;
+				in.rollAxis = (i / 25) % 3 == 0 ? 1.0f : ((i / 25) % 3 == 1 ? -1.0f : 0.5f);
+				in.throttleAxis = i < 100 ? 1.0f : (i < 200 ? -1.0f : (i < 300 ? 2.0f : -1.0f));
+				if (i == 150) in.throttlePreset = 4;
+				const float dt = dts[i % 4];
+				af.step(dt, in);
+				fc.step(dt, in);
+				trackMax(thrErr, std::fabs(af.throttle - fc.throttle));
+				trackMax(lagErr, std::fabs(af.aileronMeasDeg - fc.aileronMeasDeg));
+			}
+		}
+		check(thrErr <= 1e-6f, strf("throttle (W/S ramp, shift burn, number-row preset, clamp) matches FlightController (max diff %.2e)", thrErr));
+		check(lagErr <= 1e-4f, strf("aileron actuator lag matches FlightController at tau 0.05 and 0.6, mixed dt (max diff %.2e deg)", lagErr));
+		check(closedErr <= 1e-3f, strf("aileron lag matches cmd * (1 - exp(-t/tau)) (max error %.2e deg)", closedErr));
+	}
+
+	// Idle on the ground: the auto-brake parks it from 30 m/s inside 15 s (speed < 0.5). The threshold:
+	// throttle 0.04 brakes, SPACE's 0.05 creep does not.
+	{
+		AeroFlight f(cam, {0.0f, kSurface + 1.2f, 0.0f}, kSurface);
+		for (int i = 0; i < 3 * 60; ++i) f.step(kDt, FlightInput{});
+		glm::vec3 dir = f.forward();
+		dir.y = 0.0f;
+		dir = glm::length(dir) > 1e-6f ? glm::normalize(dir) : glm::vec3(0.0f, 0.0f, -1.0f);
+		f.body.velocity = dir * 30.0f;
+		for (int i = 0; i < 15 * 60; ++i) f.step(kDt, FlightInput{});
+		check(f.onGround() && f.brakeInput == 1.0f && f.speed() < 0.5f,
+		      strf("idle on the ground auto-brakes to a park from 30 m/s inside 15 s (onGround %d, brake %.2f, %.3f m/s)",
+		           (int)f.onGround(), f.brakeInput, f.speed()));
+
+		f.throttle = 0.04f;
+		f.step(kDt, FlightInput{});
+		const float brakeBelow = f.brakeInput;
+		f.throttle = 0.05f;
+		f.step(kDt, FlightInput{});
+		const float brakeAt = f.brakeInput;
+		check(f.onGround() && brakeBelow == 1.0f && brakeAt == 0.0f,
+		      strf("auto-brake on the ground below throttle 0.05, off at 0.05 (brake %.2f at 0.04, %.2f at 0.05)",
+		           brakeBelow, brakeAt));
+	}
+}
+
 int main() {
 	std::printf("Running vecEngine unit tests...\n\n");
 
@@ -231,6 +1013,13 @@ int main() {
 	test_holds_parsing();
 	test_obj_parser();
 	test_ground_model();
+	test_aero_atmosphere();
+	test_aero_airfoil();
+	test_aero_tunnel();
+	test_aero_trainer_targets();
+	test_aero_glide();
+	test_aero_robustness();
+	test_aero_flight_adapter();
 
 	std::printf("\n%d/%d checks passed\n", totalChecks - failedChecks, totalChecks);
 	return failedChecks == 0 ? 0 : 1;

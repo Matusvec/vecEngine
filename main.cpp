@@ -69,6 +69,9 @@ int main() {
 	glfwWindowHint(GLFW_CONTEXT_VERSION_MINOR, 3);
 	glfwWindowHint(GLFW_OPENGL_PROFILE, GLFW_OPENGL_CORE_PROFILE);
 	glfwWindowHint(GLFW_SAMPLES, 4);  // 4x MSAA — anti-aliases triangle edges
+#ifdef __APPLE__
+	glfwWindowHint(GLFW_OPENGL_FORWARD_COMPAT, GL_TRUE);  // macOS only opens a 3.3 core context forward-compatible
+#endif
 
 	GLFWwindow* window = glfwCreateWindow(2560, 1600, "vecEngine", nullptr, nullptr);
 	if (!window) {

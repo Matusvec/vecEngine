@@ -5,6 +5,7 @@
 //   C      fleet overview camera                          R  back to the ramp
 //   Mouse  orbit the camera around the aircraft (stays put)   V / right-click  snap the camera back behind
 //   W/S throttle (1..9 presets, 1 = idle), Up/Down pitch, Left/Right bank (steer on the ground), ESC quit
+//   Q/E rudder, B wheel brakes (they come on by themselves on the ground below the 0.05 idle creep)
 //   Land: line up, idle, let it settle; once stopped at idle it is parked again and SPACE takes off from there.
 //
 // Env: BLACKBOX_TAIL (N101), BLACKBOX_UDP_PORT (5005), BLACKBOX_HOLDS (../../palantir/bridge/holds.json),
@@ -24,7 +25,7 @@
 #include "blackbox/holds.h"
 #include "blackbox/telemetry.h"
 #include "core/input.h"
-#include "game/flight_controller.h"
+#include "game/aero_flight.h"
 #include "game/plane_model.h"
 #include "renderer/camera.h"
 #include "renderer/frustum.h"
@@ -83,18 +84,24 @@ int main() {
 	std::cerr << "=== BLACKBOX on vecEngine === flying " << tail << ", failing tau " << failingTau << " s\n"
 	          << "SPACE take off  F actuator failure  C fleet camera  R ramp  ESC quit\n";
 
-	glfwInit();
+	if (!glfwInit()) { std::cerr << "no GLFW\n"; return 1; }
 	glfwWindowHint(GLFW_CONTEXT_VERSION_MAJOR, 3);
 	glfwWindowHint(GLFW_CONTEXT_VERSION_MINOR, 3);
 	glfwWindowHint(GLFW_OPENGL_PROFILE, GLFW_OPENGL_CORE_PROFILE);
 	glfwWindowHint(GLFW_SAMPLES, 4);
-	if (const GLFWvidmode* mode = glfwGetVideoMode(glfwGetPrimaryMonitor())) {  // fill the monitor, still a window
-		fbWidth = mode->width;
-		fbHeight = mode->height;
+#ifdef __APPLE__
+	glfwWindowHint(GLFW_OPENGL_FORWARD_COMPAT, GL_TRUE);  // macOS only opens a 3.3 core context forward-compatible
+#endif
+	// Fill the monitor, still a window. macOS can report no primary monitor right after init: keep the default size.
+	if (GLFWmonitor* monitor = glfwGetPrimaryMonitor()) {
+		if (const GLFWvidmode* mode = glfwGetVideoMode(monitor)) {
+			fbWidth = mode->width;
+			fbHeight = mode->height;
+		}
 	}
 	GLFWwindow* window = glfwCreateWindow(fbWidth, fbHeight, "BLACKBOX", nullptr, nullptr);
-	glfwMaximizeWindow(window);
 	if (!window) { std::cerr << "no window\n"; glfwTerminate(); return 1; }
+	glfwMaximizeWindow(window);
 	glfwMakeContextCurrent(window);
 	glfwSetFramebufferSizeCallback(window, onResize);
 	if (!gladLoadGLLoader((GLADloadproc)glfwGetProcAddress)) { std::cerr << "no GLAD\n"; return 1; }
@@ -110,26 +117,10 @@ int main() {
 		Camera camera(RUNWAY_START, {0.0f, 1.0f, 0.0f}, -90.0f, 0.0f);
 		camera.farPlane = 3000.0f;  // the ground plane reaches the horizon, fog does the rest
 		Input input(window);
-		FlightController controller(camera, RUNWAY_START);
-		controller.mouseTrim = false;
+		// Rigid-body trainer (aero::AircraftDef::trainer()), at rest on its gear, engine off.
+		AeroFlight controller(camera, RUNWAY_START, GROUND);
 		controller.toggleView();  // third person from the start
 		controller.freeze();      // parked
-		controller.throttle = 0.0f;  // engine off on the ramp
-		// Calmer trainer-like handling than the arcade game. Units are metres and seconds.
-		// ponytail: tuned by feel, not aero; add lift/drag if the video needs real energy management
-		controller.minSpeed = 0.0f;         // idle in the air means you stall, like a real trainer
-		controller.gravityGain = 120.0f;    // a 30 deg dive adds ~60 m/s of target speed, a climb bleeds it
-		controller.groundY = GROUND + 1.2f; // wheels on the flat world; landings, ground roll, no wings in the dirt
-		controller.velocity = glm::vec3(0.0f);  // the constructor seeds arcade-game speed; on the ramp we start still
-		controller.maxSpeed = 150.0f;       // ~290 kt
-		controller.speedSmoothing = 0.5f;   // throttle takes a couple of seconds to bite
-		controller.pitchRate = 20.0f;       // deg/s
-		controller.maxPitch = 25.0f;
-		controller.rollRate = 70.0f;        // deg/s at full aileron
-		controller.maxRoll = 60.0f;
-		controller.autoLevelRate = 1.0f;
-		controller.yawFromRoll = 0.45f;     // 60 deg bank -> 27 deg/s turn
-		controller.stallSpeed = 40.0f;
 		Skybox skybox;
 		Overlay overlay;
 		LightingSystem lighting;
@@ -194,7 +185,7 @@ int main() {
 					std::cerr << "BLACKBOX: " << tail << " is HELD by maintenance, take-off refused\n";
 				} else {
 					parked = false;
-					controller.throttle = 0.05f;  // idle creep, a few m/s; the pilot adds power with W and rotates past rotateSpeed
+					controller.throttle = 0.05f;  // idle creep, just above the auto-brake; the pilot adds power with W and pulls (DOWN) to rotate
 					controller.unfreeze();
 					std::cerr << "BLACKBOX: " << tail << " rolling\n";
 				}
@@ -265,7 +256,9 @@ int main() {
 				std::string title = "BLACKBOX " + tail + (parked ? "  [ON RAMP, SPACE to take off]" : controller.onGround() ? "  [ROLLING, idle to stop]" : "  [AIRBORNE]");
 				if (held) title += parked ? "  *** HELD BY MAINTENANCE, grounded ***" : "  *** HELD BY MAINTENANCE, return to ramp (R) ***";
 				if (actuatorFailing) title += "  *** AILERON ACTUATOR FAILING, F to heal ***";
-				title += "  spd " + std::to_string((int)controller.speed()) + "  thr " + std::to_string((int)(controller.throttle * 100)) + "%";
+				title += "  spd " + std::to_string((int)controller.speed()) + "  thr " + std::to_string((int)(controller.throttle * 100)) + "%"
+				       + "  agl " + std::to_string((int)controller.altitudeAGL()) + " m  aoa " + std::to_string((int)std::lround(controller.lastReport.alphaDeg));
+				if (controller.stalled()) title += "  *** STALL ***";
 				glfwSetWindowTitle(window, title.c_str());
 				lastTitle = now;
 			}

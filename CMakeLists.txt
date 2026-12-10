@@ -38,6 +38,8 @@ if(BUILD_FLIGHT_GAME)
 # Build the executable — includes glad.c since it's C, not C++
 add_executable(flight
     main.cpp
+    src/aero.cpp
+    src/aero_flight.cpp
     src/balloon.cpp
     src/camera.cpp
     src/flight_controller.cpp
@@ -83,9 +85,12 @@ endif()
 endif()  # BUILD_FLIGHT_GAME
 
 # -----------------------------------------------------------------------------
-# BLACKBOX: the flight scene without the game (apps/blackbox_main.cpp)
+# BLACKBOX: the flight scene without the game (apps/blackbox_main.cpp). Needs GLFW like `flight`.
+if(BUILD_FLIGHT_GAME)
 add_executable(blackbox
     apps/blackbox_main.cpp
+    src/aero.cpp
+    src/aero_flight.cpp
     src/camera.cpp
     src/flight_controller.cpp
     src/flight_input.cpp
@@ -114,6 +119,7 @@ if(TARGET glm::glm)
 elseif(GLM_INCLUDE_DIR)
     target_include_directories(blackbox PRIVATE ${GLM_INCLUDE_DIR})
 endif()
+endif()  # BUILD_FLIGHT_GAME (blackbox)
 
 # Unit tests — pure-logic only (no GL context needed at runtime). Links glad.c
 # so GL function-pointer symbols resolve, but never calls the loader so all the
@@ -121,6 +127,8 @@ endif()
 # -----------------------------------------------------------------------------
 add_executable(flight_tests
     tests/test_main.cpp
+    src/aero.cpp
+    src/aero_flight.cpp
     src/camera.cpp
     src/flight_controller.cpp
     src/holds.cpp
@@ -139,4 +147,18 @@ if(glm_FOUND)
     target_link_libraries(flight_tests glm::glm)
 else()
     target_include_directories(flight_tests PRIVATE ${GLM_INCLUDE_DIR})
+endif()
+
+# -----------------------------------------------------------------------------
+# Wind tunnel: headless alpha sweep + trim of the aero model (apps/windtunnel_main.cpp).
+# No GL, no GLFW — builds anywhere `make test` does. `make tunnel`.
+add_executable(windtunnel
+    apps/windtunnel_main.cpp
+    src/aero.cpp
+)
+target_include_directories(windtunnel PRIVATE ${CMAKE_SOURCE_DIR}/include)
+if(glm_FOUND)
+    target_link_libraries(windtunnel glm::glm)
+else()
+    target_include_directories(windtunnel PRIVATE ${GLM_INCLUDE_DIR})
 endif()

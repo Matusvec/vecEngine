@@ -29,3 +29,6 @@ compile_commands.json
 
 # Aircraft models are real assets, not build output
 !assets/*.obj
+
+# Per-session build dirs (multi-agent work)
+build-*/
